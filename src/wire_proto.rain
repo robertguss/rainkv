@@ -1,0 +1,735 @@
+module WireProto
+
+import Crc32
+
+pub const WAL_MAGIC: Int = 0x524B574C
+pub const SNAP_MAGIC: Int = 0x524B534E
+pub const RPC_MAGIC: Int = 0x524B5250
+pub const PROTO_VER: Int = 1
+pub const WAL_REC_HARD_STATE: Int = 1
+pub const WAL_REC_ENTRY: Int = 2
+pub const WAL_REC_TRUNCATE: Int = 3
+pub const CMD_NOOP: Int = 0
+pub const CMD_PUT: Int = 1
+pub const CMD_DEL: Int = 2
+pub const CMD_CAS: Int = 3
+pub const CMD_LEASE_GRANT: Int = 4
+pub const CMD_LEASE_KEEPALIVE: Int = 5
+pub const CMD_LEASE_REVOKE: Int = 6
+pub const CMD_LEASE_EXPIRE: Int = 7
+pub const MSG_PREVOTE_REQ: Int = 1
+pub const MSG_PREVOTE_RESP: Int = 2
+pub const MSG_VOTE_REQ: Int = 3
+pub const MSG_VOTE_RESP: Int = 4
+pub const MSG_APPEND_REQ: Int = 5
+pub const MSG_APPEND_RESP: Int = 6
+pub const MSG_SNAP_REQ: Int = 7
+pub const MSG_SNAP_RESP: Int = 8
+
+derive(Eq)
+pub enum ProtoError {
+    Oom,
+    Truncated,
+    BadMagic,
+    BadCrc,
+    InvalidTag
+}
+
+pub wire(le) struct WalFrameHdr {
+    magic: u32,
+    rec_type: u16,
+    flags: u16,
+    payload_len: u32,
+    crc32: u32
+}
+
+pub wire(le) struct SnapFileHdr {
+    magic: u32,
+    version: u16,
+    flags: u16,
+    last_index: i64,
+    last_term: i64,
+    payload_len: u32,
+    crc32: u32
+}
+
+pub wire(le) struct RpcFrameHdr {
+    magic: u32,
+    version: u16,
+    msg_type: u16,
+    payload_len: u32,
+    crc32: u32
+}
+
+pub wire(le) struct WireI64 {
+    v: i64
+}
+
+pub wire(le) struct WireU32 {
+    v: u32
+}
+
+pub wire(le) struct WireU8 {
+    v: u8
+}
+
+derive(Eq)
+pub struct HardState {
+    term: Int,
+    voted_for: Int
+}
+
+derive(Eq)
+pub struct LogEntry {
+    index: Int,
+    term: Int,
+    cmd: Bytes
+}
+
+derive(Eq)
+pub struct CasCmd {
+    key: Bytes,
+    exp_rev: Int,
+    exp_val: Bytes,
+    new_val: Bytes,
+    lease_id: Int
+}
+
+derive(Eq)
+pub enum Command {
+    NoOp,
+    Put(Bytes, Bytes, Int),
+    Del(Bytes),
+    Cas(CasCmd),
+    LeaseGrant(Int, Int),
+    LeaseKeepAlive(Int, Int),
+    LeaseRevoke(Int),
+    LeaseExpire(Int)
+}
+
+derive(Eq)
+pub value struct VoteReq {
+    from: Int,
+    to: Int,
+    term: Int,
+    last_log_idx: Int,
+    last_log_term: Int
+}
+
+derive(Eq)
+pub value struct VoteResp {
+    from: Int,
+    to: Int,
+    term: Int,
+    granted: Bool
+}
+
+derive(Eq)
+pub struct AppendReq {
+    from: Int,
+    to: Int,
+    term: Int,
+    prev_idx: Int,
+    prev_term: Int,
+    leader_commit: Int,
+    read_ctx: Int,
+    entries_blob: Bytes
+}
+
+derive(Eq)
+pub value struct AppendResp {
+    from: Int,
+    to: Int,
+    term: Int,
+    success: Bool,
+    match_idx: Int,
+    conflict_term: Int,
+    conflict_idx: Int,
+    read_ctx: Int
+}
+
+derive(Eq)
+pub struct SnapReq {
+    from: Int,
+    to: Int,
+    term: Int,
+    last_idx: Int,
+    last_term: Int,
+    data: Bytes
+}
+
+derive(Eq)
+pub value struct SnapResp {
+    from: Int,
+    to: Int,
+    term: Int,
+    success: Bool,
+    last_idx: Int
+}
+
+derive(Eq)
+pub enum RaftMsg {
+    PreVoteReq(VoteReq),
+    PreVoteResp(VoteResp),
+    RequestVoteReq(VoteReq),
+    RequestVoteResp(VoteResp),
+    AppendEntriesReq(AppendReq),
+    AppendEntriesResp(AppendResp),
+    InstallSnapshotReq(SnapReq),
+    InstallSnapshotResp(SnapResp)
+}
+
+fn bool_u8(v: Bool) -> Int {
+    if v {
+        return 1
+    }
+    return 0
+}
+
+pub fn append_i64(b: inout ByteBuf, v: Int) -> Result(Unit, ProtoError) {
+    _ = try wire_append(inout b, WireI64 { v: v }) else ProtoError.Oom
+    return ok(())
+}
+
+pub fn append_u32(b: inout ByteBuf, v: Int) -> Result(Unit, ProtoError) {
+    if v < 0 or v > 4294967295 {
+        return err(ProtoError.InvalidTag)
+    }
+    _ = try wire_append(inout b, WireU32 { v: v }) else ProtoError.Oom
+    return ok(())
+}
+
+pub fn append_u8(b: inout ByteBuf, v: Int) -> Result(Unit, ProtoError) {
+    if v < 0 or v > 255 {
+        return err(ProtoError.InvalidTag)
+    }
+    _ = try wire_append(inout b, WireU8 { v: v }) else ProtoError.Oom
+    return ok(())
+}
+
+pub fn append_len_bytes(b: inout ByteBuf, s: read Bytes) -> Result(Unit, ProtoError) {
+    let n = bytes_len(read s)
+    _ = try append_u32(inout b, n)
+    if n > 0 {
+        _ = try buf_append_bytes(inout b, read s) else ProtoError.Oom
+    }
+    return ok(())
+}
+
+pub fn read_i64[r](sl: Slice(r), off: inout Int) -> Result(Int, ProtoError) {
+    let n = slice_len(sl)
+    if off < 0 or off > n or n - off < 8 {
+        return err(ProtoError.Truncated)
+    }
+    let end = off + 8
+    if end > slice_len(sl) {
+        return err(ProtoError.Truncated)
+    }
+    let seg = sl[off .. end]
+    let w = try wire_decode(WireI64, seg) else ProtoError.Truncated
+    off = end
+    return ok(w.v)
+}
+
+pub fn read_u32[r](sl: Slice(r), off: inout Int) -> Result(Int, ProtoError) {
+    let n = slice_len(sl)
+    if off < 0 or off > n or n - off < 4 {
+        return err(ProtoError.Truncated)
+    }
+    let end = off + 4
+    if end > slice_len(sl) {
+        return err(ProtoError.Truncated)
+    }
+    let seg = sl[off .. end]
+    let w = try wire_decode(WireU32, seg) else ProtoError.Truncated
+    off = end
+    return ok(w.v)
+}
+
+pub fn read_u8[r](sl: Slice(r), off: inout Int) -> Result(Int, ProtoError) {
+    let n = slice_len(sl)
+    if off < 0 or off >= n {
+        return err(ProtoError.Truncated)
+    }
+    let b = sl[off]
+    off = off + 1
+    return ok(b)
+}
+
+pub fn read_len_bytes[r](sl: Slice(r), off: inout Int) -> Result(Bytes, ProtoError) {
+    let blen = try read_u32(sl, inout off)
+    let n = slice_len(sl)
+    if blen < 0 or off < 0 or off > n or blen > n - off {
+        return err(ProtoError.Truncated)
+    }
+    if blen == 0 {
+        return ok("")
+    }
+    let end = off + blen
+    if off < 0 or off > end or end > slice_len(sl) {
+        return err(ProtoError.Truncated)
+    }
+    let seg = sl[off .. end]
+    let out = try bytes_from_slice(seg) else ProtoError.Oom
+    off = end
+    return ok(out)
+}
+
+pub fn buf_finish_bytes(b: read ByteBuf) -> Result(Bytes, ProtoError) {
+    let n = buf_len(read b)
+    if n == 0 {
+        return ok("")
+    }
+    let sl = try buf_slice(read b, 0, n) else ProtoError.Oom
+    let out = try bytes_from_slice(sl) else ProtoError.Oom
+    return ok(out)
+}
+
+pub fn encode_command(cmd: read Command) -> Result(Bytes, ProtoError) {
+    var b = try buf_new(64) else ProtoError.Oom
+    errdefer buf_free(take b)
+    match read cmd {
+        Command.NoOp => {
+            _ = try append_u8(inout b, CMD_NOOP)
+        }
+        Command.Put(k, v, lease_id) => {
+            _ = try append_u8(inout b, CMD_PUT)
+            _ = try append_len_bytes(inout b, read k)
+            _ = try append_len_bytes(inout b, read v)
+            _ = try append_i64(inout b, lease_id)
+        }
+        Command.Del(k) => {
+            _ = try append_u8(inout b, CMD_DEL)
+            _ = try append_len_bytes(inout b, read k)
+        }
+        Command.Cas(c) => {
+            _ = try append_u8(inout b, CMD_CAS)
+            _ = try append_len_bytes(inout b, read c.key)
+            _ = try append_i64(inout b, c.exp_rev)
+            _ = try append_len_bytes(inout b, read c.exp_val)
+            _ = try append_len_bytes(inout b, read c.new_val)
+            _ = try append_i64(inout b, c.lease_id)
+        }
+        Command.LeaseGrant(lease_id, expire_ms) => {
+            _ = try append_u8(inout b, CMD_LEASE_GRANT)
+            _ = try append_i64(inout b, lease_id)
+            _ = try append_i64(inout b, expire_ms)
+        }
+        Command.LeaseKeepAlive(lease_id, expire_ms) => {
+            _ = try append_u8(inout b, CMD_LEASE_KEEPALIVE)
+            _ = try append_i64(inout b, lease_id)
+            _ = try append_i64(inout b, expire_ms)
+        }
+        Command.LeaseRevoke(lease_id) => {
+            _ = try append_u8(inout b, CMD_LEASE_REVOKE)
+            _ = try append_i64(inout b, lease_id)
+        }
+        Command.LeaseExpire(now_ms) => {
+            _ = try append_u8(inout b, CMD_LEASE_EXPIRE)
+            _ = try append_i64(inout b, now_ms)
+        }
+    }
+    let out = try buf_finish_bytes(read b)
+    buf_free(take b)
+    return ok(out)
+}
+
+pub fn decode_command(raw: read Bytes) -> Result(Command, ProtoError) {
+    let sl = try bytes_slice(read raw, 0, bytes_len(read raw)) else ProtoError.Truncated
+    var off = 0
+    let tag = try read_u8(sl, inout off)
+    if tag == CMD_NOOP {
+        return ok(Command.NoOp)
+    }
+    if tag == CMD_PUT {
+        let k = try read_len_bytes(sl, inout off)
+        let v = try read_len_bytes(sl, inout off)
+        let lid = try read_i64(sl, inout off)
+        return ok(Command.Put(k, v, lid))
+    }
+    if tag == CMD_DEL {
+        let k = try read_len_bytes(sl, inout off)
+        return ok(Command.Del(k))
+    }
+    if tag == CMD_CAS {
+        let k = try read_len_bytes(sl, inout off)
+        let exp_rev = try read_i64(sl, inout off)
+        let exp_val = try read_len_bytes(sl, inout off)
+        let new_val = try read_len_bytes(sl, inout off)
+        let lid = try read_i64(sl, inout off)
+        return ok(
+            Command.Cas(
+                CasCmd { key: k, exp_rev: exp_rev, exp_val: exp_val, new_val: new_val, lease_id: lid }
+            )
+        )
+    }
+    if tag == CMD_LEASE_GRANT {
+        let lid = try read_i64(sl, inout off)
+        let exp = try read_i64(sl, inout off)
+        return ok(Command.LeaseGrant(lid, exp))
+    }
+    if tag == CMD_LEASE_KEEPALIVE {
+        let lid = try read_i64(sl, inout off)
+        let exp = try read_i64(sl, inout off)
+        return ok(Command.LeaseKeepAlive(lid, exp))
+    }
+    if tag == CMD_LEASE_REVOKE {
+        let lid = try read_i64(sl, inout off)
+        return ok(Command.LeaseRevoke(lid))
+    }
+    if tag == CMD_LEASE_EXPIRE {
+        let now_ms = try read_i64(sl, inout off)
+        return ok(Command.LeaseExpire(now_ms))
+    }
+    return err(ProtoError.InvalidTag)
+}
+
+pub fn encode_entries_blob(entries: read List(LogEntry)) -> Result(Bytes, ProtoError) {
+    var b = try buf_new(128) else ProtoError.Oom
+    errdefer buf_free(take b)
+    let cnt = list_len(read entries)
+    _ = try append_u32(inout b, cnt)
+    var i = 0
+    while i < cnt {
+        let e = try list_get(read entries, i) else ProtoError.Oom
+        _ = try append_i64(inout b, e.index)
+        _ = try append_i64(inout b, e.term)
+        _ = try append_len_bytes(inout b, read e.cmd)
+        i = i + 1
+    }
+    let out = try buf_finish_bytes(read b)
+    buf_free(take b)
+    return ok(out)
+}
+
+pub fn decode_entries_blob(raw: read Bytes) -> Result(List(LogEntry), ProtoError) {
+    let sl = try bytes_slice(read raw, 0, bytes_len(read raw)) else ProtoError.Truncated
+    var off = 0
+    let cnt = try read_u32(sl, inout off)
+    if cnt < 0 or cnt > 100000 {
+        return err(ProtoError.InvalidTag)
+    }
+    var out = try list_new(LogEntry, cnt) else ProtoError.Oom
+    errdefer list_free(take out)
+    var i = 0
+    while i < cnt {
+        let idx = try read_i64(sl, inout off)
+        let trm = try read_i64(sl, inout off)
+        let cmd = try read_len_bytes(sl, inout off)
+        _ = try list_push(inout out, LogEntry { index: idx, term: trm, cmd: cmd }) else ProtoError.Oom
+        i = i + 1
+    }
+    return ok(out)
+}
+
+pub fn raft_msg_to_id(msg: read RaftMsg) -> Int {
+    match read msg {
+        RaftMsg.PreVoteReq(r) => {
+            return r.to
+        }
+        RaftMsg.PreVoteResp(r) => {
+            return r.to
+        }
+        RaftMsg.RequestVoteReq(r) => {
+            return r.to
+        }
+        RaftMsg.RequestVoteResp(r) => {
+            return r.to
+        }
+        RaftMsg.AppendEntriesReq(r) => {
+            return r.to
+        }
+        RaftMsg.AppendEntriesResp(r) => {
+            return r.to
+        }
+        RaftMsg.InstallSnapshotReq(r) => {
+            return r.to
+        }
+        RaftMsg.InstallSnapshotResp(r) => {
+            return r.to
+        }
+    }
+}
+
+pub fn raft_msg_from_id(msg: read RaftMsg) -> Int {
+    match read msg {
+        RaftMsg.PreVoteReq(r) => {
+            return r.from
+        }
+        RaftMsg.PreVoteResp(r) => {
+            return r.from
+        }
+        RaftMsg.RequestVoteReq(r) => {
+            return r.from
+        }
+        RaftMsg.RequestVoteResp(r) => {
+            return r.from
+        }
+        RaftMsg.AppendEntriesReq(r) => {
+            return r.from
+        }
+        RaftMsg.AppendEntriesResp(r) => {
+            return r.from
+        }
+        RaftMsg.InstallSnapshotReq(r) => {
+            return r.from
+        }
+        RaftMsg.InstallSnapshotResp(r) => {
+            return r.from
+        }
+    }
+}
+
+fn encode_vote_req(pb: inout ByteBuf, r: VoteReq) -> Result(Unit, ProtoError) {
+    _ = try append_i64(inout pb, r.from)
+    _ = try append_i64(inout pb, r.to)
+    _ = try append_i64(inout pb, r.term)
+    _ = try append_i64(inout pb, r.last_log_idx)
+    _ = try append_i64(inout pb, r.last_log_term)
+    return ok(())
+}
+
+fn decode_vote_req[r](sl: Slice(r), off: inout Int) -> Result(VoteReq, ProtoError) {
+    let from = try read_i64(sl, inout off)
+    let to = try read_i64(sl, inout off)
+    let term = try read_i64(sl, inout off)
+    let lidx = try read_i64(sl, inout off)
+    let lterm = try read_i64(sl, inout off)
+    return ok(VoteReq { from: from, to: to, term: term, last_log_idx: lidx, last_log_term: lterm })
+}
+
+fn encode_vote_resp(pb: inout ByteBuf, r: VoteResp) -> Result(Unit, ProtoError) {
+    _ = try append_i64(inout pb, r.from)
+    _ = try append_i64(inout pb, r.to)
+    _ = try append_i64(inout pb, r.term)
+    _ = try append_u8(inout pb, bool_u8(r.granted))
+    return ok(())
+}
+
+fn decode_vote_resp[r](sl: Slice(r), off: inout Int) -> Result(VoteResp, ProtoError) {
+    let from = try read_i64(sl, inout off)
+    let to = try read_i64(sl, inout off)
+    let term = try read_i64(sl, inout off)
+    let g = try read_u8(sl, inout off)
+    return ok(VoteResp { from: from, to: to, term: term, granted: g != 0 })
+}
+
+pub fn encode_raft_msg(msg: read RaftMsg) -> Result(Bytes, ProtoError) {
+    var pb = try buf_new(128) else ProtoError.Oom
+    errdefer buf_free(take pb)
+    var mtype = 0
+    match read msg {
+        RaftMsg.PreVoteReq(r) => {
+            mtype = MSG_PREVOTE_REQ
+            _ = try encode_vote_req(inout pb, r)
+        }
+        RaftMsg.PreVoteResp(r) => {
+            mtype = MSG_PREVOTE_RESP
+            _ = try encode_vote_resp(inout pb, r)
+        }
+        RaftMsg.RequestVoteReq(r) => {
+            mtype = MSG_VOTE_REQ
+            _ = try encode_vote_req(inout pb, r)
+        }
+        RaftMsg.RequestVoteResp(r) => {
+            mtype = MSG_VOTE_RESP
+            _ = try encode_vote_resp(inout pb, r)
+        }
+        RaftMsg.AppendEntriesReq(r) => {
+            mtype = MSG_APPEND_REQ
+            _ = try append_i64(inout pb, r.from)
+            _ = try append_i64(inout pb, r.to)
+            _ = try append_i64(inout pb, r.term)
+            _ = try append_i64(inout pb, r.prev_idx)
+            _ = try append_i64(inout pb, r.prev_term)
+            _ = try append_i64(inout pb, r.leader_commit)
+            _ = try append_i64(inout pb, r.read_ctx)
+            _ = try append_len_bytes(inout pb, read r.entries_blob)
+        }
+        RaftMsg.AppendEntriesResp(r) => {
+            mtype = MSG_APPEND_RESP
+            _ = try append_i64(inout pb, r.from)
+            _ = try append_i64(inout pb, r.to)
+            _ = try append_i64(inout pb, r.term)
+            _ = try append_u8(inout pb, bool_u8(r.success))
+            _ = try append_i64(inout pb, r.match_idx)
+            _ = try append_i64(inout pb, r.conflict_term)
+            _ = try append_i64(inout pb, r.conflict_idx)
+            _ = try append_i64(inout pb, r.read_ctx)
+        }
+        RaftMsg.InstallSnapshotReq(r) => {
+            mtype = MSG_SNAP_REQ
+            _ = try append_i64(inout pb, r.from)
+            _ = try append_i64(inout pb, r.to)
+            _ = try append_i64(inout pb, r.term)
+            _ = try append_i64(inout pb, r.last_idx)
+            _ = try append_i64(inout pb, r.last_term)
+            _ = try append_len_bytes(inout pb, read r.data)
+        }
+        RaftMsg.InstallSnapshotResp(r) => {
+            mtype = MSG_SNAP_RESP
+            _ = try append_i64(inout pb, r.from)
+            _ = try append_i64(inout pb, r.to)
+            _ = try append_i64(inout pb, r.term)
+            _ = try append_u8(inout pb, bool_u8(r.success))
+            _ = try append_i64(inout pb, r.last_idx)
+        }
+    }
+    let plen = buf_len(read pb)
+    let psl = try buf_slice(read pb, 0, plen) else ProtoError.Oom
+    let crc = Crc32.checksum_slice(psl) & 0xFFFFFFFF
+    var frame = try buf_new(16 + plen) else ProtoError.Oom
+    errdefer buf_free(take frame)
+    let hdr = RpcFrameHdr { magic: RPC_MAGIC, version: PROTO_VER, msg_type: mtype, payload_len: plen, crc32: crc }
+    _ = try wire_append(inout frame, hdr) else ProtoError.Oom
+    if plen > 0 {
+        _ = try buf_append_slice(inout frame, psl) else ProtoError.Oom
+    }
+    let out = try buf_finish_bytes(read frame)
+    buf_free(take frame)
+    buf_free(take pb)
+    return ok(out)
+}
+
+pub fn decode_raft_msg(raw: read Bytes) -> Result(RaftMsg, ProtoError) {
+    let total = bytes_len(read raw)
+    let sl = try bytes_slice(read raw, 0, total) else ProtoError.Truncated
+    let slen = slice_len(sl)
+    if slen < 16 {
+        return err(ProtoError.Truncated)
+    }
+    let hdr = try wire_decode(RpcFrameHdr, sl[0 .. 16]) else ProtoError.Truncated
+    if hdr.magic != RPC_MAGIC or hdr.version != PROTO_VER {
+        return err(ProtoError.BadMagic)
+    }
+    let plen = hdr.payload_len
+    if plen < 0 or plen > slen - 16 {
+        return err(ProtoError.Truncated)
+    }
+    let pend = 16 + plen
+    let psl = sl[16 .. pend]
+    if Crc32.checksum_slice(psl) != hdr.crc32 {
+        return err(ProtoError.BadCrc)
+    }
+    var off = 0
+    if hdr.msg_type == MSG_PREVOTE_REQ {
+        let r = try decode_vote_req(psl, inout off)
+        return ok(RaftMsg.PreVoteReq(r))
+    }
+    if hdr.msg_type == MSG_PREVOTE_RESP {
+        let r = try decode_vote_resp(psl, inout off)
+        return ok(RaftMsg.PreVoteResp(r))
+    }
+    if hdr.msg_type == MSG_VOTE_REQ {
+        let r = try decode_vote_req(psl, inout off)
+        return ok(RaftMsg.RequestVoteReq(r))
+    }
+    if hdr.msg_type == MSG_VOTE_RESP {
+        let r = try decode_vote_resp(psl, inout off)
+        return ok(RaftMsg.RequestVoteResp(r))
+    }
+    if hdr.msg_type == MSG_APPEND_REQ {
+        let from = try read_i64(psl, inout off)
+        let to = try read_i64(psl, inout off)
+        let term = try read_i64(psl, inout off)
+        let pidx = try read_i64(psl, inout off)
+        let pterm = try read_i64(psl, inout off)
+        let lcommit = try read_i64(psl, inout off)
+        let rctx = try read_i64(psl, inout off)
+        let eblob = try read_len_bytes(psl, inout off)
+        return ok(
+            RaftMsg.AppendEntriesReq(
+                AppendReq { from: from, to: to, term: term, prev_idx: pidx, prev_term: pterm, leader_commit: lcommit, read_ctx: rctx, entries_blob: eblob }
+            )
+        )
+    }
+    if hdr.msg_type == MSG_APPEND_RESP {
+        let from = try read_i64(psl, inout off)
+        let to = try read_i64(psl, inout off)
+        let term = try read_i64(psl, inout off)
+        let okf = try read_u8(psl, inout off)
+        let midx = try read_i64(psl, inout off)
+        let cterm = try read_i64(psl, inout off)
+        let cidx = try read_i64(psl, inout off)
+        let rctx = try read_i64(psl, inout off)
+        return ok(
+            RaftMsg.AppendEntriesResp(
+                AppendResp { from: from, to: to, term: term, success: okf != 0, match_idx: midx, conflict_term: cterm, conflict_idx: cidx, read_ctx: rctx }
+            )
+        )
+    }
+    if hdr.msg_type == MSG_SNAP_REQ {
+        let from = try read_i64(psl, inout off)
+        let to = try read_i64(psl, inout off)
+        let term = try read_i64(psl, inout off)
+        let lidx = try read_i64(psl, inout off)
+        let lterm = try read_i64(psl, inout off)
+        let sdata = try read_len_bytes(psl, inout off)
+        return ok(
+            RaftMsg.InstallSnapshotReq(
+                SnapReq { from: from, to: to, term: term, last_idx: lidx, last_term: lterm, data: sdata }
+            )
+        )
+    }
+    if hdr.msg_type == MSG_SNAP_RESP {
+        let from = try read_i64(psl, inout off)
+        let to = try read_i64(psl, inout off)
+        let term = try read_i64(psl, inout off)
+        let okf = try read_u8(psl, inout off)
+        let lidx = try read_i64(psl, inout off)
+        return ok(
+            RaftMsg.InstallSnapshotResp(
+                SnapResp { from: from, to: to, term: term, success: okf != 0, last_idx: lidx }
+            )
+        )
+    }
+    return err(ProtoError.InvalidTag)
+}
+
+test "wire_proto command, entries, and raft rpc round-trips plus crc tamper rejection" {
+    expect_eq(wire_size(WalFrameHdr), 16)
+    expect_eq(wire_size(SnapFileHdr), 32)
+    expect_eq(wire_size(RpcFrameHdr), 16)
+    let c1 = Command.Cas(
+        CasCmd { key: "k1", exp_rev: 7, exp_val: "old", new_val: "new_value_longer_than_23_bytes", lease_id: 99 }
+    )
+    let enc1 = try encode_command(read c1) else 1
+    let dec1 = try decode_command(read enc1) else 2
+    expect(Eq.eq(read c1, read dec1))
+    var ents = try list_new(LogEntry, 4) else 3
+    errdefer list_free(take ents)
+    let c2 = try encode_command(read Command.Put("alpha", "beta", 5)) else 4
+    _ = try list_push(inout ents, LogEntry { index: 1, term: 2, cmd: c2 }) else 5
+    let blob = try encode_entries_blob(read ents) else 6
+    let msg = RaftMsg.AppendEntriesReq(
+        AppendReq { from: 1, to: 2, term: 3, prev_idx: 10, prev_term: 2, leader_commit: 9, read_ctx: 44, entries_blob: blob }
+    )
+    let raw = try encode_raft_msg(read msg) else 7
+    let dec_msg = try decode_raft_msg(read raw) else 8
+    expect(Eq.eq(read msg, read dec_msg))
+    expect_eq(raft_msg_from_id(read dec_msg), 1)
+    expect_eq(raft_msg_to_id(read dec_msg), 2)
+    list_free(take ents)
+    let raw_sl = try bytes_slice(read raw, 0, bytes_len(read raw)) else 12
+    var flipped = try buf_new(bytes_len(read raw)) else 13
+    errdefer buf_free(take flipped)
+    var i = 0
+    while i < slice_len(raw_sl) {
+        var bv = raw_sl[i]
+        if i == 16 {
+            bv = bv ^ 0xFF
+        }
+        _ = try buf_push_byte(inout flipped, bv) else 14
+        i = i + 1
+    }
+    let bad_bytes = try buf_finish_bytes(read flipped) else 15
+    match decode_raft_msg(read bad_bytes) {
+        ok(_) => {
+            expect(false)
+        }
+        err(e) => {
+            expect(Eq.eq(read e, read ProtoError.BadCrc))
+        }
+    }
+    buf_free(take flipped)
+}
