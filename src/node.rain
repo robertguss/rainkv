@@ -229,25 +229,21 @@ fn peer_outbox_wait_drain(pq: Cown(PeerOutbox)) -> Result(List(Bytes), Int) {
     return res
 }
 
-fn send_frame_all(stream: read TcpStream, frame: read Bytes) -> Result(Unit, Int) with Net {
-    let flen = bytes_len(read frame)
-    if flen == 0 {
+fn send_buf_all(stream: read TcpStream, buf: read ByteBuf) -> Result(Unit, Int) with Net {
+    let total = buf_len(read buf)
+    if total == 0 {
         return ok(())
     }
-    var buf = try buf_new(flen)
-    errdefer buf_free(take buf)
-    _ = try buf_append_bytes(inout buf, read frame)
     var sent = 0
-    while sent < flen {
+    while sent < total {
         if sent == 0 {
             let n = try tcp_send_buf(read stream, read buf)
             if n <= 0 {
-                buf_free(take buf)
                 return err(1)
             }
             sent = sent +% n
         } else {
-            let rem = flen -% sent
+            let rem = total -% sent
             var tail = try buf_new(rem)
             errdefer buf_free(take tail)
             let sl = try buf_slice(read buf, sent, rem)
@@ -255,28 +251,25 @@ fn send_frame_all(stream: read TcpStream, frame: read Bytes) -> Result(Unit, Int
             let n = try tcp_send_buf(read stream, read tail)
             buf_free(take tail)
             if n <= 0 {
-                buf_free(take buf)
                 return err(1)
             }
             sent = sent +% n
         }
     }
-    buf_free(take buf)
     return ok(())
 }
 
 fn send_batch_on_stream(stream: read TcpStream, batch: read List(Bytes)) -> Bool with Net {
+    let cnt = list_len(read batch)
+    if cnt == 0 {
+        return true
+    }
+    var total_len = 0
     var i = 0
-    while i < list_len(read batch) {
+    while i < cnt {
         match list_get(read batch, i) {
             ok(frame) => {
-                match send_frame_all(read stream, read frame) {
-                    ok(_) => {
-                    }
-                    err(_) => {
-                        return false
-                    }
-                }
+                total_len = total_len +% bytes_len(read frame)
             }
             err(_) => {
                 return false
@@ -284,7 +277,47 @@ fn send_batch_on_stream(stream: read TcpStream, batch: read List(Bytes)) -> Bool
         }
         i = i + 1
     }
-    return true
+    if total_len == 0 {
+        return true
+    }
+    match buf_new(total_len) {
+        ok(cb_init) => {
+            var cb = cb_init
+            var j = 0
+            while j < cnt {
+                match list_get(read batch, j) {
+                    ok(frame) => {
+                        match buf_append_bytes(inout cb, read frame) {
+                            ok(_) => {
+                            }
+                            err(_) => {
+                                buf_free(take cb)
+                                return false
+                            }
+                        }
+                    }
+                    err(_) => {
+                        buf_free(take cb)
+                        return false
+                    }
+                }
+                j = j + 1
+            }
+            var ok_send = true
+            match send_buf_all(read stream, read cb) {
+                ok(_) => {
+                }
+                err(_) => {
+                    ok_send = false
+                }
+            }
+            buf_free(take cb)
+            return ok_send
+        }
+        err(_) => {
+            return false
+        }
+    }
 }
 
 fn run_peer_sender(host: read Bytes, port: Int, pq: Cown(PeerOutbox)) -> Unit with Net, Clock {
@@ -809,9 +842,43 @@ fn resolve_ready_read(
     return ok(())
 }
 
+fn push_outbox_msgs(
+    out: read Outbox,
+    pq1: Cown(PeerOutbox),
+    pq2: Cown(PeerOutbox),
+    pq3: Cown(PeerOutbox),
+    pq4: Cown(PeerOutbox),
+    pq5: Cown(PeerOutbox)
+) -> Result(Unit, Int) {
+    let mcnt = Raft.outbox_msg_count(read out)
+    var mi = 0
+    while mi < mcnt {
+        let m = try Raft.outbox_msg_at(read out, mi)
+        let dst = WireProto.raft_msg_to_id(read m)
+        let frame = try WireProto.encode_raft_msg(read m) else 2
+        route_peer_msg(dst, read frame, pq1, pq2, pq3, pq4, pq5)
+        mi = mi + 1
+    }
+    return ok(())
+}
+
+fn save_snap_reopen_fd(
+    wal: inout WalStore,
+    fd: take File,
+    sidx: Int,
+    sterm: Int,
+    sdata: read Bytes
+) -> Result(File, Int) with Files {
+    file_close(take fd)
+    _ = try Wal.wal_save_snapshot(inout wal, sidx, sterm, read sdata) else 1
+    let nfd = try Wal.wal_open_fd(read wal) else 1
+    return ok(nfd)
+}
+
 fn flush_live_outbox(
     raft: inout RaftNode,
     wal: inout WalStore,
+    fd_in: take File,
     kv: inout Store,
     out: read Outbox,
     snap_threshold: Int,
@@ -825,59 +892,168 @@ fn flush_live_outbox(
     pwrites: inout List(PendingClientWrite),
     preads: inout List(PendingClientRead),
     last_watch_rev: inout Int
-) -> Result(Unit, Int) with Files {
-    if Raft.outbox_persist_hs(read out) {
-        let hs = Raft.outbox_hs(read out)
-        _ = try Wal.wal_persist_hard_state(inout wal, read hs) else 1
-    }
-    if Raft.outbox_install_snap(read out) {
-        let sidx = Raft.outbox_snap_index(read out)
-        let sterm = Raft.outbox_snap_term(read out)
-        let sdata = try Raft.outbox_snap_data(read out)
-        _ = try Wal.wal_save_snapshot(inout wal, sidx, sterm, read sdata) else 1
-    }
+) -> Result(File, Int) with Files {
+    var fd = fd_in
+    let persist_hs = Raft.outbox_persist_hs(read out)
+    let install_snap = Raft.outbox_install_snap(read out)
     let trunc = Raft.outbox_truncate_from(read out)
     let pcnt = Raft.outbox_persist_entry_count(read out)
-    if trunc > 0 or pcnt > 0 {
-        var batch = try list_new(LogEntry, pcnt +% 1)
-        errdefer list_free(take batch)
-        var i = 0
-        while i < pcnt {
-            _ = try list_push(inout batch, try Raft.outbox_persist_entry_at(read out, i))
-            i = i + 1
+    let can_pipeline = Raft.raft_role(read raft) == ROLE_LEADER and not persist_hs and not install_snap and trunc == 0 and pcnt > 0
+    if can_pipeline {
+        match push_outbox_msgs(read out, pq1, pq2, pq3, pq4, pq5) {
+            ok(_) => {
+            }
+            err(e) => {
+                file_close(take fd)
+                return err(e)
+            }
         }
-        _ = try Wal.wal_append_entries(inout wal, read batch, trunc) else 1
-        list_free(take batch)
     }
-    let mcnt = Raft.outbox_msg_count(read out)
-    var mi = 0
-    while mi < mcnt {
-        let m = try Raft.outbox_msg_at(read out, mi)
-        let dst = WireProto.raft_msg_to_id(read m)
-        let frame = try WireProto.encode_raft_msg(read m) else 2
-        route_peer_msg(dst, read frame, pq1, pq2, pq3, pq4, pq5)
-        mi = mi + 1
-    }
-    if Raft.outbox_install_snap(read out) {
+    if install_snap {
         let sidx = Raft.outbox_snap_index(read out)
         let sterm = Raft.outbox_snap_term(read out)
-        let sdata = try Raft.outbox_snap_data(read out)
-        _ = try KvStore.kv_snapshot_restore(inout kv, read sdata, sidx, sterm)
+        match Raft.outbox_snap_data(read out) {
+            ok(sdata) => {
+                match save_snap_reopen_fd(inout wal, take fd, sidx, sterm, read sdata) {
+                    ok(nfd) => {
+                        fd = nfd
+                    }
+                    err(e) => {
+                        return err(e)
+                    }
+                }
+            }
+            err(e) => {
+                file_close(take fd)
+                return err(e)
+            }
+        }
+    }
+    if persist_hs or trunc > 0 or pcnt > 0 {
+        let hs = Raft.outbox_hs(read out)
+        match list_new(LogEntry, pcnt +% 1) {
+            ok(b_init) => {
+                var batch = b_init
+                var i = 0
+                var ok_b = true
+                while i < pcnt and ok_b {
+                    match Raft.outbox_persist_entry_at(read out, i) {
+                        ok(e) => {
+                            match list_push(inout batch, e) {
+                                ok(_) => {
+                                }
+                                err(_) => {
+                                    ok_b = false
+                                }
+                            }
+                        }
+                        err(_) => {
+                            ok_b = false
+                        }
+                    }
+                    i = i + 1
+                }
+                var ok_w = ok_b
+                if ok_w {
+                    match Wal.wal_persist_batch_fd(inout wal, read fd, persist_hs, read hs, read batch, trunc) {
+                        ok(_) => {
+                        }
+                        err(_) => {
+                            ok_w = false
+                        }
+                    }
+                }
+                list_free(take batch)
+                if not ok_w {
+                    file_close(take fd)
+                    return err(1)
+                }
+            }
+            err(e) => {
+                file_close(take fd)
+                return err(e)
+            }
+        }
+    }
+    if not can_pipeline {
+        match push_outbox_msgs(read out, pq1, pq2, pq3, pq4, pq5) {
+            ok(_) => {
+            }
+            err(e) => {
+                file_close(take fd)
+                return err(e)
+            }
+        }
+    }
+    if install_snap {
+        let sidx = Raft.outbox_snap_index(read out)
+        let sterm = Raft.outbox_snap_term(read out)
+        match Raft.outbox_snap_data(read out) {
+            ok(sdata) => {
+                match KvStore.kv_snapshot_restore(inout kv, read sdata, sidx, sterm) {
+                    ok(_) => {
+                    }
+                    err(e) => {
+                        file_close(take fd)
+                        return err(e)
+                    }
+                }
+            }
+            err(e) => {
+                file_close(take fd)
+                return err(e)
+            }
+        }
     }
     let ccnt = Raft.outbox_committed_count(read out)
     var ci = 0
     while ci < ccnt {
-        let e = try Raft.outbox_committed_at(read out, ci)
-        let ares = try KvStore.kv_apply(inout kv, e.index, e.term, read e.cmd)
-        sync_watch_hub(read kv, wh, inout last_watch_rev)
-        _ = try resolve_committed_write(e.index, e.term, read ares, mb, inout pwrites)
+        match Raft.outbox_committed_at(read out, ci) {
+            ok(e) => {
+                match KvStore.kv_apply(inout kv, e.index, e.term, read e.cmd) {
+                    ok(ares) => {
+                        sync_watch_hub(read kv, wh, inout last_watch_rev)
+                        match resolve_committed_write(e.index, e.term, read ares, mb, inout pwrites) {
+                            ok(_) => {
+                            }
+                            err(err_c) => {
+                                file_close(take fd)
+                                return err(err_c)
+                            }
+                        }
+                    }
+                    err(err_c) => {
+                        file_close(take fd)
+                        return err(err_c)
+                    }
+                }
+            }
+            err(err_c) => {
+                file_close(take fd)
+                return err(err_c)
+            }
+        }
         ci = ci + 1
     }
     let rcnt = Raft.outbox_ready_read_count(read out)
     var ri = 0
     while ri < rcnt {
-        let rid = try Raft.outbox_ready_read_at(read out, ri)
-        _ = try resolve_ready_read(rid, read kv, mb, inout preads)
+        match Raft.outbox_ready_read_at(read out, ri) {
+            ok(rid) => {
+                match resolve_ready_read(rid, read kv, mb, inout preads) {
+                    ok(_) => {
+                    }
+                    err(err_c) => {
+                        file_close(take fd)
+                        return err(err_c)
+                    }
+                }
+            }
+            err(err_c) => {
+                file_close(take fd)
+                return err(err_c)
+            }
+        }
         ri = ri + 1
     }
     if snap_threshold > 0 {
@@ -886,13 +1062,34 @@ fn flush_live_outbox(
         if applied -% sidx >= snap_threshold {
             let sterm = Raft.log_term_at(read raft, applied)
             if sterm > 0 {
-                let sdata = try KvStore.kv_snapshot_encode(read kv)
-                _ = try Wal.wal_save_snapshot(inout wal, applied, sterm, read sdata) else 1
-                _ = try Raft.raft_compact(inout raft, applied, sterm, read sdata)
+                match KvStore.kv_snapshot_encode(read kv) {
+                    ok(sdata) => {
+                        match save_snap_reopen_fd(inout wal, take fd, applied, sterm, read sdata) {
+                            ok(nfd) => {
+                                fd = nfd
+                            }
+                            err(err_c) => {
+                                return err(err_c)
+                            }
+                        }
+                        match Raft.raft_compact(inout raft, applied, sterm, read sdata) {
+                            ok(_) => {
+                            }
+                            err(err_c) => {
+                                file_close(take fd)
+                                return err(err_c)
+                            }
+                        }
+                    }
+                    err(err_c) => {
+                        file_close(take fd)
+                        return err(err_c)
+                    }
+                }
             }
         }
     }
-    return ok(())
+    return ok(fd)
 }
 
 fn handle_one_client_req(
@@ -905,7 +1102,8 @@ fn handle_one_client_req(
     pwrites: inout List(PendingClientWrite),
     preads: inout List(PendingClientRead),
     next_lease_id: inout Int,
-    had_proposal: inout Bool
+    had_proposal: inout Bool,
+    had_read_hb: inout Bool
 ) -> Result(Unit, Int) with Clock {
     match read req.op {
         ClientOp.Status => {
@@ -924,8 +1122,11 @@ fn handle_one_client_req(
     let now_ms = clock_wall_ms()
     match read req.op {
         ClientOp.Get(k) => {
-            match Raft.raft_request_read_index(inout raft, req.req_id, inout out) {
-                ok(_) => {
+            match Raft.raft_request_read_index_queued(inout raft, req.req_id, inout out) {
+                ok(need_hb) => {
+                    if need_hb {
+                        had_read_hb = true
+                    }
                     _ = try list_push(
                         inout preads,
                         PendingClientRead { req_id: req.req_id, kind: PR_GET, key: try bytes_clone(read k), limit: 0 }
@@ -938,8 +1139,11 @@ fn handle_one_client_req(
             }
         }
         ClientOp.ListPrefix(pfx, lim) => {
-            match Raft.raft_request_read_index(inout raft, req.req_id, inout out) {
-                ok(_) => {
+            match Raft.raft_request_read_index_queued(inout raft, req.req_id, inout out) {
+                ok(need_hb) => {
+                    if need_hb {
+                        had_read_hb = true
+                    }
                     _ = try list_push(
                         inout preads,
                         PendingClientRead { req_id: req.req_id, kind: PR_LIST, key: try bytes_clone(read pfx), limit: lim }
@@ -1022,6 +1226,243 @@ fn handle_one_client_req(
     return ok(())
 }
 
+fn run_raft_loop(
+    wal: inout WalStore,
+    fd_init: take File,
+    raft: inout RaftNode,
+    kv: inout Store,
+    out: inout Outbox,
+    pwrites: inout List(PendingClientWrite),
+    preads: inout List(PendingClientRead),
+    rcfg: RaftConfig,
+    peers: read List(PeerEndpoint),
+    mb: Cown(NodeMailbox),
+    wh: Cown(WatchHub),
+    pq1: Cown(PeerOutbox),
+    pq2: Cown(PeerOutbox),
+    pq3: Cown(PeerOutbox),
+    pq4: Cown(PeerOutbox),
+    pq5: Cown(PeerOutbox)
+) -> Unit with Files, Clock, Entropy {
+    var fd = fd_init
+    var next_lease_id = (rcfg.id *% 1000000) +% (clock_wall_ms() & 0x7FFFF) +% 1
+    var last_watch_rev = KvStore.kv_revision(read kv)
+    var lease_tick_acc = 0
+    var running = true
+    while running {
+        match HttpApi.mailbox_wait_drain(mb) {
+            err(_) => {
+                file_close(take fd)
+                return ()
+            }
+            ok(batch_init) => {
+                var batch = batch_init
+                if HttpApi.drained_shutdown(read batch) {
+                    running = false
+                } else {
+                    let rcnt = HttpApi.drained_rpc_count(read batch)
+                    var ri = 0
+                    while ri < rcnt {
+                        match HttpApi.drained_rpc_at(read batch, ri) {
+                            ok(raw) => {
+                                match WireProto.decode_raft_msg(read raw) {
+                                    ok(msg) => {
+                                        Raft.outbox_clear(inout out)
+                                        match Raft.raft_step_msg(inout raft, read msg, inout out, entropy_u64()) {
+                                            ok(_) => {
+                                                match flush_live_outbox(
+                                                    inout raft,
+                                                    inout wal,
+                                                    take fd,
+                                                    inout kv,
+                                                    read out,
+                                                    rcfg.snap_threshold,
+                                                    mb,
+                                                    wh,
+                                                    pq1,
+                                                    pq2,
+                                                    pq3,
+                                                    pq4,
+                                                    pq5,
+                                                    inout pwrites,
+                                                    inout preads,
+                                                    inout last_watch_rev
+                                                ) {
+                                                    ok(nfd) => {
+                                                        fd = nfd
+                                                    }
+                                                    err(_) => {
+                                                        HttpApi.drained_batch_free(take batch)
+                                                        return ()
+                                                    }
+                                                }
+                                            }
+                                            err(_) => {
+                                            }
+                                        }
+                                    }
+                                    err(_) => {
+                                    }
+                                }
+                            }
+                            err(_) => {
+                            }
+                        }
+                        ri = ri + 1
+                    }
+                    let ticks = HttpApi.drained_ticks(read batch)
+                    var ti = 0
+                    while ti < ticks {
+                        Raft.outbox_clear(inout out)
+                        match Raft.raft_tick(inout raft, inout out, entropy_u64()) {
+                            ok(_) => {
+                                match flush_live_outbox(
+                                    inout raft,
+                                    inout wal,
+                                    take fd,
+                                    inout kv,
+                                    read out,
+                                    rcfg.snap_threshold,
+                                    mb,
+                                    wh,
+                                    pq1,
+                                    pq2,
+                                    pq3,
+                                    pq4,
+                                    pq5,
+                                    inout pwrites,
+                                    inout preads,
+                                    inout last_watch_rev
+                                ) {
+                                    ok(nfd) => {
+                                        fd = nfd
+                                    }
+                                    err(_) => {
+                                        HttpApi.drained_batch_free(take batch)
+                                        return ()
+                                    }
+                                }
+                            }
+                            err(_) => {
+                            }
+                        }
+                        lease_tick_acc = lease_tick_acc +% 1
+                        if lease_tick_acc >= 8 {
+                            lease_tick_acc = 0
+                            if Raft.raft_role(read raft) == ROLE_LEADER and KvStore.kv_lease_count(read kv) > 0 {
+                                Raft.outbox_clear(inout out)
+                                match WireProto.encode_command(read Command.LeaseExpire(clock_wall_ms())) {
+                                    ok(exp_cmd) => {
+                                        match Raft.raft_propose(inout raft, read exp_cmd, inout out) {
+                                            ok(_) => {
+                                                match flush_live_outbox(
+                                                    inout raft,
+                                                    inout wal,
+                                                    take fd,
+                                                    inout kv,
+                                                    read out,
+                                                    rcfg.snap_threshold,
+                                                    mb,
+                                                    wh,
+                                                    pq1,
+                                                    pq2,
+                                                    pq3,
+                                                    pq4,
+                                                    pq5,
+                                                    inout pwrites,
+                                                    inout preads,
+                                                    inout last_watch_rev
+                                                ) {
+                                                    ok(nfd) => {
+                                                        fd = nfd
+                                                    }
+                                                    err(_) => {
+                                                        HttpApi.drained_batch_free(take batch)
+                                                        return ()
+                                                    }
+                                                }
+                                            }
+                                            err(_) => {
+                                            }
+                                        }
+                                    }
+                                    err(_) => {
+                                    }
+                                }
+                            }
+                        }
+                        ti = ti + 1
+                    }
+                    let qcnt = HttpApi.drained_req_count(read batch)
+                    if qcnt > 0 {
+                        Raft.outbox_clear(inout out)
+                        var had_prop = false
+                        var had_read_hb = false
+                        var qi = 0
+                        while qi < qcnt {
+                            match HttpApi.drained_req_at(read batch, qi) {
+                                ok(req) => {
+                                    _ = handle_one_client_req(
+                                        read req,
+                                        inout raft,
+                                        read kv,
+                                        read peers,
+                                        inout out,
+                                        mb,
+                                        inout pwrites,
+                                        inout preads,
+                                        inout next_lease_id,
+                                        inout had_prop,
+                                        inout had_read_hb
+                                    )
+                                }
+                                err(_) => {
+                                }
+                            }
+                            qi = qi + 1
+                        }
+                        if had_prop {
+                            _ = Raft.raft_flush_proposals(inout raft, inout out)
+                        }
+                        if had_read_hb {
+                            _ = Raft.raft_flush_read_index(inout raft, inout out)
+                        }
+                        match flush_live_outbox(
+                            inout raft,
+                            inout wal,
+                            take fd,
+                            inout kv,
+                            read out,
+                            rcfg.snap_threshold,
+                            mb,
+                            wh,
+                            pq1,
+                            pq2,
+                            pq3,
+                            pq4,
+                            pq5,
+                            inout pwrites,
+                            inout preads,
+                            inout last_watch_rev
+                        ) {
+                            ok(nfd) => {
+                                fd = nfd
+                            }
+                            err(_) => {
+                                HttpApi.drained_batch_free(take batch)
+                                return ()
+                            }
+                        }
+                    }
+                    fail_pending_on_stepdown(read raft, read peers, mb, inout pwrites, inout preads)
+                }
+                HttpApi.drained_batch_free(take batch)
+            }
+        }
+    }
+    file_close(take fd)
+}
+
 fn run_raft_core(
     wal_prefix: read Bytes,
     rcfg: RaftConfig,
@@ -1036,6 +1477,8 @@ fn run_raft_core(
 ) -> Result(Unit, Int) with Files, Clock, Entropy {
     var wal = try Wal.wal_open(read wal_prefix, false) else 1
     errdefer Wal.wal_close(take wal)
+    var fd = try Wal.wal_open_fd(read wal) else 1
+    errdefer file_close(take fd)
     var raft = try Raft.raft_new_from_wal(rcfg, read wal, entropy_u64())
     errdefer Raft.raft_free(take raft)
     var kv = try KvStore.kv_new()
@@ -1050,148 +1493,24 @@ fn run_raft_core(
     errdefer list_free(take pwrites)
     var preads = try list_new(PendingClientRead, 32)
     errdefer list_free(take preads)
-    var next_lease_id = (rcfg.id *% 1000000) +% (clock_wall_ms() & 0x7FFFF) +% 1
-    var last_watch_rev = KvStore.kv_revision(read kv)
-    var lease_tick_acc = 0
-    var running = true
-    while running {
-        var batch = try HttpApi.mailbox_wait_drain(mb)
-        errdefer HttpApi.drained_batch_free(take batch)
-        if HttpApi.drained_shutdown(read batch) {
-            running = false
-        } else {
-            let rcnt = HttpApi.drained_rpc_count(read batch)
-            var ri = 0
-            while ri < rcnt {
-                let raw = try HttpApi.drained_rpc_at(read batch, ri)
-                match WireProto.decode_raft_msg(read raw) {
-                    ok(msg) => {
-                        Raft.outbox_clear(inout out)
-                        _ = try Raft.raft_step_msg(inout raft, read msg, inout out, entropy_u64())
-                        _ = try flush_live_outbox(
-                            inout raft,
-                            inout wal,
-                            inout kv,
-                            read out,
-                            rcfg.snap_threshold,
-                            mb,
-                            wh,
-                            pq1,
-                            pq2,
-                            pq3,
-                            pq4,
-                            pq5,
-                            inout pwrites,
-                            inout preads,
-                            inout last_watch_rev
-                        )
-                    }
-                    err(_) => {
-                    }
-                }
-                ri = ri + 1
-            }
-            let ticks = HttpApi.drained_ticks(read batch)
-            var ti = 0
-            while ti < ticks {
-                Raft.outbox_clear(inout out)
-                _ = try Raft.raft_tick(inout raft, inout out, entropy_u64())
-                _ = try flush_live_outbox(
-                    inout raft,
-                    inout wal,
-                    inout kv,
-                    read out,
-                    rcfg.snap_threshold,
-                    mb,
-                    wh,
-                    pq1,
-                    pq2,
-                    pq3,
-                    pq4,
-                    pq5,
-                    inout pwrites,
-                    inout preads,
-                    inout last_watch_rev
-                )
-                lease_tick_acc = lease_tick_acc +% 1
-                if lease_tick_acc >= 8 {
-                    lease_tick_acc = 0
-                    if Raft.raft_role(read raft) == ROLE_LEADER and KvStore.kv_lease_count(read kv) > 0 {
-                        Raft.outbox_clear(inout out)
-                        let exp_cmd = try WireProto.encode_command(read Command.LeaseExpire(clock_wall_ms())) else 2
-                        match Raft.raft_propose(inout raft, read exp_cmd, inout out) {
-                            ok(_) => {
-                                _ = try flush_live_outbox(
-                                    inout raft,
-                                    inout wal,
-                                    inout kv,
-                                    read out,
-                                    rcfg.snap_threshold,
-                                    mb,
-                                    wh,
-                                    pq1,
-                                    pq2,
-                                    pq3,
-                                    pq4,
-                                    pq5,
-                                    inout pwrites,
-                                    inout preads,
-                                    inout last_watch_rev
-                                )
-                            }
-                            err(_) => {
-                            }
-                        }
-                    }
-                }
-                ti = ti + 1
-            }
-            let qcnt = HttpApi.drained_req_count(read batch)
-            if qcnt > 0 {
-                Raft.outbox_clear(inout out)
-                var had_prop = false
-                var qi = 0
-                while qi < qcnt {
-                    let req = try HttpApi.drained_req_at(read batch, qi)
-                    _ = try handle_one_client_req(
-                        read req,
-                        inout raft,
-                        read kv,
-                        read peers,
-                        inout out,
-                        mb,
-                        inout pwrites,
-                        inout preads,
-                        inout next_lease_id,
-                        inout had_prop
-                    )
-                    qi = qi + 1
-                }
-                if had_prop {
-                    _ = try Raft.raft_flush_proposals(inout raft, inout out)
-                }
-                _ = try flush_live_outbox(
-                    inout raft,
-                    inout wal,
-                    inout kv,
-                    read out,
-                    rcfg.snap_threshold,
-                    mb,
-                    wh,
-                    pq1,
-                    pq2,
-                    pq3,
-                    pq4,
-                    pq5,
-                    inout pwrites,
-                    inout preads,
-                    inout last_watch_rev
-                )
-            }
-            fail_pending_on_stepdown(read raft, read peers, mb, inout pwrites, inout preads)
-        }
-        HttpApi.drained_batch_free(take batch)
-    }
+    run_raft_loop(
+        inout wal,
+        take fd,
+        inout raft,
+        inout kv,
+        inout out,
+        inout pwrites,
+        inout preads,
+        rcfg,
+        read peers,
+        mb,
+        wh,
+        pq1,
+        pq2,
+        pq3,
+        pq4,
+        pq5
+    )
     list_free(take preads)
     list_free(take pwrites)
     Raft.outbox_free(take out)

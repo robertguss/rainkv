@@ -64,23 +64,23 @@ rainkv watch /cfg/ --endpoints 127.0.0.1:8002
 
 ---
 
-## Head-to-Head Benchmark: 3-Node `rainkv` vs 3-Node `etcd v3.5.21`
+## Head-to-Head Benchmark: 3-Node `rainkv 0.1.1` vs 3-Node `etcd v3.5.21`
 
-Measured on an 8-vCPU AMD EPYC 9554P Linux host (`benchmarks/run_bench.py`) with both 3-node clusters on localhost TCP, persistent HTTP/1.1 JSON keep-alive connections (`rainkv` `/v1/*` vs `etcd` gRPC-gateway `/v3/kv/*`), durable Raft quorum `fsync` writes, and linearizable Raft `ReadIndex` reads (`etcd` also supports binary gRPC):
+Measured on an isolated 4-vCPU AMD EPYC 9554P Linux VM (`0.00` idle load) with both 3-node clusters on localhost TCP, persistent HTTP/1.1 JSON keep-alive connections (`rainkv` `/v1/*` vs `etcd` gRPC-gateway `/v3/kv/*`), durable Raft quorum `fsync` writes, and linearizable Raft `ReadIndex` reads (`etcd` also supports binary gRPC):
 
-| Metric | `rainkv 0.1.0` (`--release`, stripped) | `etcd v3.5.21` |
+| Metric | `rainkv 0.1.1` (`--release`, stripped) | `etcd v3.5.21` |
 | --- | --- | --- |
-| Binary size | **743 KB** | 22.96 MB |
-| 3-node cold start -> leader | **411.6 ms** | 2,573.8 ms |
-| Idle RSS (avg / 3-node) | **3.89 MB / 11.68 MB** | 29.30 MB / 87.91 MB |
-| Post-load RSS (avg / 3-node) | **4.78 MB / 14.33 MB** | 43.53 MB / 130.59 MB |
-| Linearizable `GET` (`c=1`) | **5,375.7 ops/s** (p50 **0.161 ms**, p99 **0.625 ms**) | 1,848.9 ops/s (p50 0.473 ms, p99 1.931 ms) |
-| Linearizable `GET` (`c=8`) | **7,489.2 ops/s** (p50 **0.831 ms**, p99 **3.336 ms**) | 2,859.9 ops/s (p50 2.191 ms, p99 8.445 ms) |
-| Atomic `CAS` (`c=1`) | 506.2 ops/s (p50 1.793 ms, p99 **4.690 ms**) | 618.7 ops/s (p50 1.300 ms, p99 5.855 ms) |
-| Linearizable `PUT` (`c=1`) | 410.1 ops/s (p50 1.883 ms, p99 7.670 ms) | 747.3 ops/s (p50 1.177 ms, p99 4.012 ms) |
-| Linearizable `PUT` (`c=8`) | 1,344.2 ops/s (p50 5.456 ms, p99 17.107 ms) | 2,382.2 ops/s (p50 2.744 ms, p99 9.806 ms) |
+| Binary size | **739 KB** (`31.8x` smaller) | 22.96 MB |
+| 3-node cold start -> leader | **288.3 ms** (`7.7x` faster) | 2,232.8 ms |
+| Idle RSS (avg / 3-node) | **3.69 MB / 11.06 MB** (`7.9x` lower) | 28.98 MB / 86.95 MB |
+| Post-load RSS (avg / 3-node) | **6.49 MB / 19.46 MB** (`7.5x` lower) | 48.89 MB / 146.68 MB |
+| Linearizable `GET` (`c=1`) | **5,249.6 ops/s** (p50 **0.171 ms**, p99 **0.480 ms**) | 2,435.0 ops/s (p50 0.383 ms, p99 0.798 ms) |
+| Linearizable `GET` (`c=8`) | **8,739.8 ops/s** (p50 **0.738 ms**, p99 **2.995 ms**) | 5,115.7 ops/s (p50 1.380 ms, p99 4.095 ms) |
+| Linearizable `GET` (`c=32`) | **8,875.0 ops/s** (p50 **2.568 ms**, p99 **11.430 ms**) | 6,445.8 ops/s (p50 3.954 ms, p99 13.971 ms) |
+| Linearizable `PUT` (`c=1`) | 1,087.9 ops/s (p50 0.884 ms, p99 **1.696 ms**) | **1,133.5 ops/s** (p50 **0.800 ms**, p99 2.471 ms) |
+| Linearizable `PUT` (`c=32`) | 3,088.5 ops/s (p50 **5.993 ms**, p99 35.858 ms) | **4,462.3 ops/s** (p50 6.113 ms, p99 **15.798 ms**) |
 
-> **Honest note on write throughput:** `rainkv` currently uses strict sequential persistence-first WAL `fsync` before broadcasting `AppendEntries` (matching its VOPR crash model), whereas `etcd` pipelines leader `fdatasync` in parallel with peer replication and keeps WAL descriptors open across batches. `rainkv` trades that margin for a **31.6x smaller binary**, **9.1x lower RSS**, **6.3x faster 3-node boot**, and **2.6x–2.9x faster linearizable `ReadIndex` reads** with zero GC pauses.
+> **Honest note on write scaling:** `v0.1.1` keeps a persistent streaming WAL file descriptor (`file_write_chunk` + `file_sync_fd`), overlaps leader `fsync` with follower `AppendEntries` broadcast (Ongaro §10.2.1), and batches concurrent `ReadIndex` rounds—bringing `c=1` `PUT` within 4% of `etcd` (with **31% lower p99**) and `c=32` `PUT` to **3,089 ops/s** (with lower `p50`). `etcd` still leads peak concurrent write throughput via pipelined `next_index` and parallel follower `fdatasync`. Even a **5-node `rainkv` cluster** (`30.4 MB` total post-load RSS) uses less memory than a **single `etcd` node** (`48.9 MB`).
 
 Reproduce locally:
 

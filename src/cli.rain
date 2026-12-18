@@ -7,7 +7,7 @@ import std.Str
 import WireProto
 import Node
 
-pub const RAINKV_VERSION: Bytes = "rainkv 0.1.0"
+pub const RAINKV_VERSION: Bytes = "rainkv 0.1.1"
 
 pub fn collect_os_args() -> Result(List(Bytes), Int) with Env {
     let n = args_count()

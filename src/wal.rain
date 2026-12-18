@@ -544,6 +544,85 @@ pub fn wal_reopen_in_place(w: inout WalStore, skip_crc: Bool) -> Result(Unit, Wa
     return ok(())
 }
 
+pub fn wal_open_fd(w: read WalStore) -> Result(File, WalError) with Files {
+    match file_open(read w.wal_path, 2) {
+        ok(f) => {
+            return ok(f)
+        }
+        err(code) => {
+            if code == 2 {
+                return err(WalError.Oom)
+            }
+            return err(WalError.Io(code))
+        }
+    }
+}
+
+pub fn wal_persist_batch_fd(
+    w: inout WalStore,
+    fd: read File,
+    persist_hs: Bool,
+    hs: read HardState,
+    new_entries: read List(LogEntry),
+    truncate_from: Int
+) -> Result(Unit, WalError) with Files {
+    let cnt = list_len(read new_entries)
+    if not persist_hs and truncate_from <= 0 and cnt == 0 {
+        return ok(())
+    }
+    var buf = try buf_new(256) else WalError.Oom
+    errdefer buf_free(take buf)
+    if persist_hs {
+        let hsp = try encode_hard_state_payload(read hs)
+        _ = try append_wal_frame(inout buf, WAL_REC_HARD_STATE, read hsp)
+    }
+    if truncate_from > 0 {
+        let tp = try encode_truncate_payload(truncate_from)
+        _ = try append_wal_frame(inout buf, WAL_REC_TRUNCATE, read tp)
+    }
+    var i = 0
+    while i < cnt {
+        let e = try list_get(read new_entries, i) else WalError.Oom
+        let ep = try encode_entry_payload(read e)
+        _ = try append_wal_frame(inout buf, WAL_REC_ENTRY, read ep)
+        i = i + 1
+    }
+    match file_write_chunk(read fd, read buf) {
+        ok(_) => {
+        }
+        err(code) => {
+            if code == 2 {
+                return err(WalError.Oom)
+            }
+            return err(WalError.Io(code))
+        }
+    }
+    match file_sync_fd(read fd) {
+        ok(_) => {
+        }
+        err(code) => {
+            return err(WalError.Io(code))
+        }
+    }
+    buf_free(take buf)
+    if persist_hs {
+        w.hard_state = HardState { term: hs.term, voted_for: hs.voted_for }
+    }
+    if truncate_from > 0 {
+        pop_entries_from(inout w.entries, truncate_from)
+    }
+    var j = 0
+    while j < cnt {
+        let e = try list_get(read new_entries, j) else WalError.Oom
+        if e.index > w.snap_index {
+            pop_entries_from(inout w.entries, e.index)
+            _ = try list_push(inout w.entries, e) else WalError.Oom
+        }
+        j = j + 1
+    }
+    return ok(())
+}
+
 pub fn wal_close(w: take WalStore) -> Unit {
     let WalStore { wal_path: _, snap_path: _, tmp_path: _, hard_state: _, snap_index: _, snap_term: _, snap_data: _, entries: entries } = w
     list_free(take entries)

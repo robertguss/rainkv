@@ -873,25 +873,42 @@ pub fn raft_propose(n: inout RaftNode, cmd: read Bytes, out: inout Outbox) -> Re
     return ok(idx)
 }
 
-pub fn raft_request_read_index(n: inout RaftNode, req_id: Int, out: inout Outbox) -> Result(Unit, Int) {
+pub fn raft_request_read_index_queued(n: inout RaftNode, req_id: Int, out: inout Outbox) -> Result(Bool, Int) {
     if n.role != ROLE_LEADER {
         return err(1)
     }
     if n.cfg.bugs.stale_read_index {
         _ = try list_push(inout out.ready_reads, req_id)
-        return ok(())
+        return ok(false)
     }
     if n.commit_index < n.term_noop_index {
         return err(2)
     }
-    n.read_round_seq = n.read_round_seq +% 1
-    let rid = n.read_round_seq
+    let rid = n.read_round_seq +% 1
     let w = ReadWaiter { req_id: req_id, read_index: n.commit_index, round_id: rid, ack_mask: bit_for_peer(n.cfg.id) }
     _ = try list_push(inout n.read_waiters, w)
     if quorum_size(n.cfg.peer_count) <= 1 {
-        return flush_ready_reads(inout n, inout out)
+        _ = try flush_ready_reads(inout n, inout out)
+        return ok(false)
     }
+    return ok(true)
+}
+
+pub fn raft_flush_read_index(n: inout RaftNode, out: inout Outbox) -> Result(Unit, Int) {
+    if n.role != ROLE_LEADER {
+        return ok(())
+    }
+    n.read_round_seq = n.read_round_seq +% 1
+    let rid = n.read_round_seq
     _ = try broadcast_append(read n, rid, inout out)
+    return ok(())
+}
+
+pub fn raft_request_read_index(n: inout RaftNode, req_id: Int, out: inout Outbox) -> Result(Unit, Int) {
+    let need_hb = try raft_request_read_index_queued(inout n, req_id, inout out)
+    if need_hb {
+        return raft_flush_read_index(inout n, inout out)
+    }
     return ok(())
 }
 
