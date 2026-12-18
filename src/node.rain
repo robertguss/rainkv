@@ -651,7 +651,34 @@ fn route_peer_msg(
 
 fn sync_watch_hub(kv: read Store, wh: Cown(WatchHub), last_pushed_rev: inout Int) -> Unit {
     let wcnt = KvStore.kv_watch_count(read kv)
-    var i = 0
+    if wcnt <= 0 {
+        return ()
+    }
+    match KvStore.kv_watch_at(read kv, wcnt - 1) {
+        ok(last_ev) => {
+            if last_ev.rev <= last_pushed_rev {
+                return ()
+            }
+        }
+        err(_) => {
+            return ()
+        }
+    }
+    var start = wcnt - 1
+    while start > 0 {
+        match KvStore.kv_watch_at(read kv, start - 1) {
+            ok(prev_ev) => {
+                if prev_ev.rev <= last_pushed_rev {
+                    break
+                }
+                start = start - 1
+            }
+            err(_) => {
+                break
+            }
+        }
+    }
+    var i = start
     while i < wcnt {
         match KvStore.kv_watch_at(read kv, i) {
             ok(ev) => {
@@ -877,7 +904,8 @@ fn handle_one_client_req(
     mb: Cown(NodeMailbox),
     pwrites: inout List(PendingClientWrite),
     preads: inout List(PendingClientRead),
-    next_lease_id: inout Int
+    next_lease_id: inout Int,
+    had_proposal: inout Bool
 ) -> Result(Unit, Int) with Clock {
     match read req.op {
         ClientOp.Status => {
@@ -925,7 +953,8 @@ fn handle_one_client_req(
         }
         ClientOp.Put(k, v, lid) => {
             let cmd_b = try WireProto.encode_command(read Command.Put(try bytes_clone(read k), try bytes_clone(read v), lid)) else 2
-            let idx = try Raft.raft_propose(inout raft, read cmd_b, inout out)
+            let idx = try Raft.raft_propose_append_only(inout raft, read cmd_b, inout out)
+            had_proposal = true
             let t = Raft.raft_term(read raft)
             _ = try list_push(
                 inout pwrites,
@@ -934,7 +963,8 @@ fn handle_one_client_req(
         }
         ClientOp.Del(k) => {
             let cmd_b = try WireProto.encode_command(read Command.Del(try bytes_clone(read k))) else 2
-            let idx = try Raft.raft_propose(inout raft, read cmd_b, inout out)
+            let idx = try Raft.raft_propose_append_only(inout raft, read cmd_b, inout out)
+            had_proposal = true
             let t = Raft.raft_term(read raft)
             _ = try list_push(
                 inout pwrites,
@@ -944,7 +974,8 @@ fn handle_one_client_req(
         ClientOp.Cas(c) => {
             let cc = CasCmd { key: try bytes_clone(read c.key), exp_rev: c.exp_rev, exp_val: try bytes_clone(read c.exp_val), new_val: try bytes_clone(read c.new_val), lease_id: c.lease_id }
             let cmd_b = try WireProto.encode_command(read Command.Cas(cc)) else 2
-            let idx = try Raft.raft_propose(inout raft, read cmd_b, inout out)
+            let idx = try Raft.raft_propose_append_only(inout raft, read cmd_b, inout out)
+            had_proposal = true
             let t = Raft.raft_term(read raft)
             _ = try list_push(
                 inout pwrites,
@@ -956,7 +987,8 @@ fn handle_one_client_req(
             next_lease_id = next_lease_id +% 1
             let exp_ms = now_ms +% ttl
             let cmd_b = try WireProto.encode_command(read Command.LeaseGrant(lid, exp_ms)) else 2
-            let idx = try Raft.raft_propose(inout raft, read cmd_b, inout out)
+            let idx = try Raft.raft_propose_append_only(inout raft, read cmd_b, inout out)
+            had_proposal = true
             let t = Raft.raft_term(read raft)
             _ = try list_push(
                 inout pwrites,
@@ -966,7 +998,8 @@ fn handle_one_client_req(
         ClientOp.LeaseKeepAlive(lid, ttl) => {
             let exp_ms = now_ms +% ttl
             let cmd_b = try WireProto.encode_command(read Command.LeaseKeepAlive(lid, exp_ms)) else 2
-            let idx = try Raft.raft_propose(inout raft, read cmd_b, inout out)
+            let idx = try Raft.raft_propose_append_only(inout raft, read cmd_b, inout out)
+            had_proposal = true
             let t = Raft.raft_term(read raft)
             _ = try list_push(
                 inout pwrites,
@@ -975,7 +1008,8 @@ fn handle_one_client_req(
         }
         ClientOp.LeaseRevoke(lid) => {
             let cmd_b = try WireProto.encode_command(read Command.LeaseRevoke(lid)) else 2
-            let idx = try Raft.raft_propose(inout raft, read cmd_b, inout out)
+            let idx = try Raft.raft_propose_append_only(inout raft, read cmd_b, inout out)
+            had_proposal = true
             let t = Raft.raft_term(read raft)
             _ = try list_push(
                 inout pwrites,
@@ -1113,21 +1147,29 @@ fn run_raft_core(
                 ti = ti + 1
             }
             let qcnt = HttpApi.drained_req_count(read batch)
-            var qi = 0
-            while qi < qcnt {
-                let req = try HttpApi.drained_req_at(read batch, qi)
+            if qcnt > 0 {
                 Raft.outbox_clear(inout out)
-                _ = try handle_one_client_req(
-                    read req,
-                    inout raft,
-                    read kv,
-                    read peers,
-                    inout out,
-                    mb,
-                    inout pwrites,
-                    inout preads,
-                    inout next_lease_id
-                )
+                var had_prop = false
+                var qi = 0
+                while qi < qcnt {
+                    let req = try HttpApi.drained_req_at(read batch, qi)
+                    _ = try handle_one_client_req(
+                        read req,
+                        inout raft,
+                        read kv,
+                        read peers,
+                        inout out,
+                        mb,
+                        inout pwrites,
+                        inout preads,
+                        inout next_lease_id,
+                        inout had_prop
+                    )
+                    qi = qi + 1
+                }
+                if had_prop {
+                    _ = try Raft.raft_flush_proposals(inout raft, inout out)
+                }
                 _ = try flush_live_outbox(
                     inout raft,
                     inout wal,
@@ -1145,7 +1187,6 @@ fn run_raft_core(
                     inout preads,
                     inout last_watch_rev
                 )
-                qi = qi + 1
             }
             fail_pending_on_stepdown(read raft, read peers, mb, inout pwrites, inout preads)
         }

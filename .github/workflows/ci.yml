@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  verify:
+    name: Format, Sanitizer Tests, VOPR & Live 3-Node Chaos
+    runs-on: ubuntu-latest
+    env:
+      RAIN_TAG: v0.10.0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang python3
+
+      - name: Install Rain toolchain (${{ env.RAIN_TAG }})
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/robertguss/rain/releases/download/${RAIN_TAG}/rain-${RAIN_TAG}-x86_64-linux.tar.gz" -o /tmp/rain.tar.gz
+          tar -C /tmp -xzf /tmp/rain.tar.gz
+          echo "/tmp/rain-${RAIN_TAG}-x86_64-linux/bin" >> "$GITHUB_PATH"
+
+      - name: Format, check, and sanitized leak-checked unit tests
+        run: |
+          set -euo pipefail
+          rain version
+          rain format --check --forbid-comments
+          rain check --forbid-comments
+          RAIN_CHECK_LEAKS=1 rain test --sanitize --forbid-comments
+
+      - name: Deterministic VOPR 100-seed sanitized soak
+        run: |
+          set -euo pipefail
+          rain sim --jobs 4 --seeds 100 --max-events 65536 --max-file-bytes 2097152 --faults files,clock,crash --rate 10 --sanitize --json src/sim_vopr.rain
+
+      - name: Live 3-node cluster integration and kill -9 failover chaos
+        run: |
+          set -euo pipefail
+          rain build --sanitize -o /tmp/rainkv-asan src/main.rain
+          python3 scripts/test_live_cluster.py --bin /tmp/rainkv-asan

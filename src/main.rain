@@ -32,5 +32,5 @@ fn main() -> Int {
 }
 
 test "main version constant matches pre-1.0 policy" {
-    expect(bytes_eq(read RAINKV_VERSION, "rainkv 0.1.0-dev"))
+    expect(bytes_eq(read RAINKV_VERSION, "rainkv 0.1.0"))
 }

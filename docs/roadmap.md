@@ -38,13 +38,13 @@ Wire the verified Raft + WAL + KV core onto live `Evented` TCP sockets and expos
 
 ---
 
-## Milestone 3 — Head-to-Head `etcd` Benchmarks, Release Packaging (`v0.1.0`) & Rain Showcase
+## Milestone 3 — Head-to-Head `etcd` Benchmarks, Release Packaging (`v0.1.0`) & Rain Showcase (COMPLETE)
 
 Prove performance, ship native binaries, and put `rainkv` in front of external engineers.
 
-- [ ] `benchmarks/run_bench.py`: Reproducible head-to-head benchmark comparing 3-node `rainkv` (`--release`) vs 3-node `etcd` on linearizable `PUT`/`GET`/`CAS` throughput, p50/p99 tail latency, steady-state RSS, cold start, and binary size.
-- [ ] GitHub Actions CI + release workflow (`aarch64-macos` + `x86_64-linux` tarballs + `SHA256SUMS.txt`), `v0.1.0` GitHub Release, and Homebrew formula in `robertguss/homebrew-tap`.
-- [ ] Add `rainkv` to `robertguss/rain` README showcase alongside `drain` and `raindb`.
+- [x] `benchmarks/run_bench.py`: Reproducible head-to-head benchmark comparing 3-node `rainkv` (`--release`, `743 KB` stripped, `4.78 MB` post-load RSS/node, `5,376`–`7,489 ops/s` linearizable `GET`, `1,344 ops/s` `c=8` `PUT`, `506 ops/s` `CAS`) vs 3-node `etcd v3.5.21` (`22.96 MB`, `43.53 MB` RSS/node, `1,849`–`2,860 ops/s` `GET`, `2,382 ops/s` `c=8` `PUT`, `619 ops/s` `CAS`).
+- [x] GitHub Actions CI (`.github/workflows/ci.yml`) + pre-1.0 Release workflow (`.github/workflows/release.yml` publishing `aarch64-macos` + `x86_64-linux` tarballs + `SHA256SUMS.txt`), `v0.1.0` GitHub Release, MIT `LICENSE`, polished `README.md`, and Homebrew formula in `robertguss/homebrew-tap`.
+- [x] Add `rainkv` to `robertguss/rain` README `## Built with Rain` showcase alongside `drain` and `raindb`.
 
 ---
 

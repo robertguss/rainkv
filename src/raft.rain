@@ -844,7 +844,7 @@ pub fn raft_step_msg(
     }
 }
 
-pub fn raft_propose(n: inout RaftNode, cmd: read Bytes, out: inout Outbox) -> Result(Int, Int) {
+pub fn raft_propose_append_only(n: inout RaftNode, cmd: read Bytes, out: inout Outbox) -> Result(Int, Int) {
     if n.role != ROLE_LEADER {
         return err(1)
     }
@@ -855,8 +855,21 @@ pub fn raft_propose(n: inout RaftNode, cmd: read Bytes, out: inout Outbox) -> Re
     _ = try list_push(inout out.persist_entries, LogEntry { index: idx, term: n.hard_state.term, cmd: c2 })
     _ = try list_set(inout n.match_index, n.cfg.id, idx)
     _ = try list_set(inout n.next_index, n.cfg.id, idx +% 1)
+    return ok(idx)
+}
+
+pub fn raft_flush_proposals(n: inout RaftNode, out: inout Outbox) -> Result(Unit, Int) {
+    if n.role != ROLE_LEADER {
+        return ok(())
+    }
     _ = try advance_leader_commit(inout n, inout out)
     _ = try broadcast_append(read n, 0, inout out)
+    return ok(())
+}
+
+pub fn raft_propose(n: inout RaftNode, cmd: read Bytes, out: inout Outbox) -> Result(Int, Int) {
+    let idx = try raft_propose_append_only(inout n, read cmd, inout out)
+    _ = try raft_flush_proposals(inout n, inout out)
     return ok(idx)
 }
 

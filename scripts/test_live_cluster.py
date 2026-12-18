@@ -199,7 +199,7 @@ def run_suite(bin_path):
     cl = Cluster(bin_path, workdir)
     try:
         v = run_cli(bin_path, ["--version"], cl.env)
-        assert "rainkv 0.1.0-dev" in v.stdout, v.stdout
+        assert "rainkv 0.1.0" in v.stdout, v.stdout
         check_clean_stderr("cli --version", v.stderr)
 
         for nid in [1, 2, 3]:
