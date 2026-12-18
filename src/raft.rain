@@ -220,6 +220,45 @@ pub fn raft_new_from_wal(cfg: RaftConfig, w: read WalStore, seed_jitter: Int) ->
     )
 }
 
+pub fn raft_reset_from_wal(n: inout RaftNode, w: read WalStore, seed_jitter: Int) -> Result(Unit, Int) {
+    let wcnt = Wal.wal_entry_count(read w)
+    let wsidx = Wal.wal_snap_index(read w)
+    let wstrm = Wal.wal_snap_term(read w)
+    let whs = Wal.wal_hard_state(read w)
+    let sd = try Wal.wal_snap_data(read w)
+    list_clear(inout n.log)
+    var i = 0
+    while i < wcnt {
+        let e = try Wal.wal_entry_at(read w, i)
+        _ = try list_push(inout n.log, e)
+        i = i + 1
+    }
+    let last_i = wsidx +% list_len(read n.log)
+    var p = 0
+    while p <= n.cfg.peer_count {
+        _ = try list_set(inout n.next_index, p, last_i +% 1)
+        _ = try list_set(inout n.match_index, p, 0)
+        p = p +% 1
+    }
+    list_clear(inout n.read_waiters)
+    n.role = ROLE_FOLLOWER
+    n.leader_id = 0
+    n.hard_state = whs
+    n.snap_index = wsidx
+    n.snap_term = wstrm
+    n.snap_data = sd
+    n.commit_index = wsidx
+    n.last_applied = wsidx
+    n.term_noop_index = 0
+    n.ticks_since_heard = 0
+    n.ticks_since_hb = 0
+    n.election_deadline = pick_deadline(n.cfg, seed_jitter)
+    n.vote_mask = 0
+    n.pre_vote_mask = 0
+    n.read_round_seq = 0
+    return ok(())
+}
+
 pub fn raft_free(n: take RaftNode) -> Unit {
     let RaftNode { cfg: _, role: _, leader_id: _, hard_state: _, snap_index: _, snap_term: _, snap_data: _, log: log, commit_index: _, last_applied: _, term_noop_index: _, next_index: next_idx, match_index: match_idx, ticks_since_heard: _, ticks_since_hb: _, election_deadline: _, vote_mask: _, pre_vote_mask: _, read_round_seq: _, read_waiters: rw } = n
     list_free(take log)
@@ -580,8 +619,9 @@ fn handle_append_req(n: inout RaftNode, req: read AppendReq, out: inout Outbox) 
     }
     var ents = try WireProto.decode_entries_blob(read req.entries_blob) else 2
     errdefer list_free(take ents)
+    let ent_count = list_len(read ents)
     var i = 0
-    while i < list_len(read ents) {
+    while i < ent_count {
         let e = try list_get(read ents, i)
         if e.index > n.snap_index {
             let cur_last = last_log_index(read n)
@@ -603,17 +643,24 @@ fn handle_append_req(n: inout RaftNode, req: read AppendReq, out: inout Outbox) 
     }
     list_free(take ents)
     let new_last = last_log_index(read n)
+    var matched_end = req.prev_idx +% ent_count
+    if matched_end > new_last {
+        matched_end = new_last
+    }
+    if matched_end < n.snap_index {
+        matched_end = n.snap_index
+    }
     if req.leader_commit > n.commit_index {
         var target = req.leader_commit
-        if new_last < target {
-            target = new_last
+        if matched_end < target {
+            target = matched_end
         }
         if target > n.commit_index {
             n.commit_index = target
             _ = try drain_committed(inout n, inout out)
         }
     }
-    let ok_resp = AppendResp { from: n.cfg.id, to: req.from, term: n.hard_state.term, success: true, match_idx: new_last, conflict_term: 0, conflict_idx: 0, read_ctx: req.read_ctx }
+    let ok_resp = AppendResp { from: n.cfg.id, to: req.from, term: n.hard_state.term, success: true, match_idx: matched_end, conflict_term: 0, conflict_idx: 0, read_ctx: req.read_ctx }
     _ = try list_push(inout out.msgs, RaftMsg.AppendEntriesResp(ok_resp))
     return ok(())
 }
@@ -696,7 +743,7 @@ fn handle_snap_req(n: inout RaftNode, req: read SnapReq, out: inout Outbox) -> R
         n.leader_id = req.from
     }
     n.ticks_since_heard = 0
-    if req.last_idx > n.snap_index {
+    if req.last_idx > n.snap_index and req.last_idx > n.commit_index {
         let keep_suffix = log_term_at(read n, req.last_idx) == req.last_term
         var kept = try list_new(LogEntry, 16)
         errdefer list_free(take kept)
@@ -721,18 +768,18 @@ fn handle_snap_req(n: inout RaftNode, req: read SnapReq, out: inout Outbox) -> R
         n.snap_index = req.last_idx
         n.snap_term = req.last_term
         n.snap_data = try bytes_clone(read req.data)
-        if req.last_idx > n.commit_index {
-            n.commit_index = req.last_idx
-        }
-        if req.last_idx > n.last_applied {
-            n.last_applied = req.last_idx
-        }
+        n.commit_index = req.last_idx
+        n.last_applied = req.last_idx
         out.install_snap = true
         out.snap_index = req.last_idx
         out.snap_term = req.last_term
         out.snap_data = try bytes_clone(read req.data)
     }
-    let okr = SnapResp { from: n.cfg.id, to: req.from, term: n.hard_state.term, success: true, last_idx: n.snap_index }
+    var ack_idx = n.snap_index
+    if n.commit_index > ack_idx {
+        ack_idx = n.commit_index
+    }
+    let okr = SnapResp { from: n.cfg.id, to: req.from, term: n.hard_state.term, success: true, last_idx: ack_idx }
     _ = try list_push(inout out.msgs, RaftMsg.InstallSnapshotResp(okr))
     return ok(())
 }

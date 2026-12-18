@@ -392,6 +392,14 @@ pub fn kv_snapshot_restore(
     return ok(())
 }
 
+pub fn kv_last_applied(s: read Store) -> Int {
+    return s.last_applied
+}
+
+pub fn kv_revision(s: read Store) -> Int {
+    return s.revision
+}
+
 pub fn kv_state_hash(s: read Store) -> Result(Int, Int) {
     let raw = try kv_snapshot_encode(read s)
     return ok(Crc32.checksum_bytes(read raw) & 0xFFFFFFFF)

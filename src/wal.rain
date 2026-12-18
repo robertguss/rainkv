@@ -463,6 +463,87 @@ pub fn wal_entry_at(w: read WalStore, pos: Int) -> Result(LogEntry, Int) {
     return list_get(read w.entries, pos)
 }
 
+pub fn wal_reopen_in_place(w: inout WalStore, skip_crc: Bool) -> Result(Unit, WalError) with Files {
+    var hs = HardState { term: 0, voted_for: 0 }
+    var snap_index = 0
+    var snap_term = 0
+    var snap_data = ""
+    if file_exists(read w.snap_path) {
+        var sraw = ""
+        match file_read(read w.snap_path) {
+            ok(b) => {
+                sraw = b
+            }
+            err(code) => {
+                if code == 2 {
+                    return err(WalError.Oom)
+                }
+                return err(WalError.Io(code))
+            }
+        }
+        let ssl = try bytes_slice(read sraw, 0, bytes_len(read sraw)) else WalError.Corrupt
+        let slen = slice_len(ssl)
+        if slen < 32 {
+            return err(WalError.Corrupt)
+        }
+        let shdr = try wire_decode(SnapFileHdr, ssl[0 .. 32]) else WalError.Corrupt
+        if shdr.magic != SNAP_MAGIC or shdr.version != PROTO_VER {
+            return err(WalError.Corrupt)
+        }
+        let plen = shdr.payload_len
+        if plen < 0 or plen > slen - 32 {
+            return err(WalError.Corrupt)
+        }
+        let pend = 32 + plen
+        if pend > slice_len(ssl) {
+            return err(WalError.Corrupt)
+        }
+        let psl = ssl[32 .. pend]
+        if not skip_crc and (Crc32.checksum_slice(psl) & 0xFFFFFFFF) != shdr.crc32 {
+            return err(WalError.Corrupt)
+        }
+        snap_index = shdr.last_index
+        snap_term = shdr.last_term
+        if plen > 0 {
+            snap_data = try bytes_from_slice(psl) else WalError.Oom
+        }
+    }
+    var entries = try list_new(LogEntry, 32) else WalError.Oom
+    errdefer list_free(take entries)
+    var had_torn_tail = false
+    if file_exists(read w.wal_path) {
+        var wraw = ""
+        match file_read(read w.wal_path) {
+            ok(b) => {
+                wraw = b
+            }
+            err(code) => {
+                if code == 2 {
+                    return err(WalError.Oom)
+                }
+                return err(WalError.Io(code))
+            }
+        }
+        had_torn_tail = try replay_wal_bytes(read wraw, snap_index, skip_crc, inout hs, inout entries)
+    }
+    if had_torn_tail {
+        _ = try rewrite_wal_image(read w.tmp_path, read w.wal_path, read hs, read entries)
+    }
+    w.hard_state = hs
+    w.snap_index = snap_index
+    w.snap_term = snap_term
+    w.snap_data = snap_data
+    list_clear(inout w.entries)
+    var i = 0
+    while i < list_len(read entries) {
+        let e = try list_get(read entries, i) else WalError.Oom
+        _ = try list_push(inout w.entries, e) else WalError.Oom
+        i = i + 1
+    }
+    list_free(take entries)
+    return ok(())
+}
+
 pub fn wal_close(w: take WalStore) -> Unit {
     let WalStore { wal_path: _, snap_path: _, tmp_path: _, hard_state: _, snap_index: _, snap_term: _, snap_data: _, entries: entries } = w
     list_free(take entries)

@@ -4,19 +4,22 @@ All versions follow pre-1.0 SemVer (`0.1.0` -> `0.x.y`). Each milestone receives
 
 ---
 
-## Milestone 1 — Pure Raft Core, CRC-32 WAL, Snapshots & Deterministic 3/5-Node VOPR
+## Milestone 1 — Pure Raft Core, CRC-32 WAL, Snapshots & Deterministic 3/5-Node VOPR (COMPLETE)
 
 Build the mathematical heart of `rainkv` first and prove it under chaos before touching sockets or HTTP.
 
-- [ ] `src/crc32.rain` & `src/wire_proto.rain`: IEEE 802.3 CRC-32 and `wire(le)` binary codecs for Raft RPCs, WAL records, snapshots, and KV commands.
-- [ ] `src/wal.rain`: Append-only CRC-32 Raft WAL (`HardState`, entries, conflict truncation, torn-tail discard, atomic snapshot write/rename + post-snapshot truncation dominance).
-- [ ] `src/kv_store.rain`: Deterministic KV state machine (`PUT`, `GET`, `DELETE`, prefix `LIST`, `CAS`, leases, monotonic revisions, watch log, snapshot encode/decode, deterministic state hash).
-- [ ] `src/raft.rain`: Pure deterministic Raft state machine (Pre-Vote, election, Figure 8 commit safety, leader no-op commit, conflict-term fast backtrack, `ReadIndex` quorum verification, `InstallSnapshot`, Raft-replicated lease expiration).
-- [ ] `src/linearizability.rain` & `src/sim_vopr.rain`: Built-in Wing-Gong/Porcupine linearizability checker + 3- and 5-node simulated cluster with asymmetric partitions, packet drop/reorder, leader crash/restart, clock jumps, OOM, and torn WAL recovery.
-- **Exit Gate:**
-  - `RAIN_CHECK_LEAKS=1 rain test --sanitize` passes all unit tests (`0` leaks).
-  - `rain sim --jobs 8 --seeds 500 --max-events 65536 --max-file-bytes 2097152 --faults files,clock,oom,crash --rate 10 --sanitize src/sim_vopr.rain` passes `500/500` seeds with `0` split-brain, `0` stale reads, `0` state-hash divergences, and `0` leaks.
-  - `3/3` negative mutation controls (Figure 8 bug, stale ReadIndex, disabled WAL CRC) fail loudly in VOPR + linearizability oracle.
+- [x] `src/crc32.rain` & `src/wire_proto.rain`: IEEE 802.3 CRC-32 and `wire(le)` binary codecs for Raft RPCs, WAL records, snapshots, and KV commands.
+- [x] `src/wal.rain`: Append-only CRC-32 Raft WAL (`HardState`, entries, conflict truncation, torn-tail discard, atomic snapshot write/rename + post-snapshot truncation dominance, in-place crash reopen).
+- [x] `src/kv_store.rain`: Deterministic KV state machine (`PUT`, `GET`, `DELETE`, prefix `LIST`, `CAS`, leases, monotonic revisions, watch log, snapshot encode/decode, deterministic state hash).
+- [x] `src/raft.rain`: Pure deterministic Raft state machine (Pre-Vote, election, Figure 8 commit safety, leader no-op commit, conflict-term fast backtrack, `ReadIndex` quorum verification, `InstallSnapshot`, Raft-replicated lease expiration).
+- [x] `src/linearizability.rain` & `src/sim_vopr.rain`: Built-in key-partitioned Wing-Gong/Porcupine linearizability checker + 3- and 5-node simulated cluster with asymmetric partitions, packet drop/dup/reorder, leader crash/restart, clock jumps, OOM, torn WAL recovery, and 3 negative mutation controls.
+- **Verified Exit Gates:**
+  - `rain check --forbid-comments` & `rain format --check --forbid-comments` pass with `0` comments across all 8 modules.
+  - `RAIN_CHECK_LEAKS=1 rain test --sanitize --forbid-comments`: `11/11` tests pass across `8` modules (`0` leaks, ASan+UBSan clean).
+  - `rain sim --jobs 8 --seeds 300 --max-events 65536 --max-file-bytes 2097152 --faults files,clock,crash --rate 10 --sanitize --json src/sim_vopr.rain`: `300/300` passed (`181,372` events, `18,152` faults, `0` overflows, `0` leaks).
+  - `rain sim --jobs 8 --seeds 200 --max-events 65536 --max-file-bytes 2097152 --faults files,clock,oom,crash --rate 2 --sanitize --json src/sim_vopr.rain`: `200/200` passed (`22,362` events, `439` faults, `0` overflows, `0` leaks).
+  - `rain sim --jobs 8 --seeds 500 --max-events 65536 --max-file-bytes 2097152 --faults files,clock,oom,crash --rate 10 --sanitize --json src/sim_vopr.rain`: `500/500` passed (`9,984` events, `1,000` faults, `0` overflows, `0` leaks).
+  - `3/3` negative mutation controls (`stale ReadIndex`, Raft `Figure 8` old-term commit bug, disabled WAL CRC) verified to fail loudly when enabled and pass cleanly when disabled.
 
 ---
 

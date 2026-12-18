@@ -1,0 +1,1586 @@
+module SimVopr
+
+import Crc32
+import WireProto
+import Wal
+import KvStore
+import Raft
+import Linearizability
+
+const ERR_ELECTION_SAFETY: Int = 100
+const ERR_LOG_MATCHING: Int = 101
+const ERR_COMMIT_DURABILITY: Int = 102
+const ERR_STATE_HASH: Int = 103
+const ERR_LINEARIZABILITY: Int = 104
+const ERR_CORRUPT_STORE: Int = 105
+const ERR_CONVERGENCE: Int = 106
+const ERR_TRANSIENT_IO: Int = 107
+
+pub struct NetPacket {
+    deliver_tick: Int,
+    msg: RaftMsg
+}
+
+pub linear struct SimNet {
+    blocked: List(Int),
+    queue: List(NetPacket)
+}
+
+pub value struct PendingWrite {
+    op_pos: Int,
+    log_index: Int,
+    log_term: Int
+}
+
+pub struct PendingRead {
+    req_id: Int,
+    op_pos: Int,
+    node_id: Int,
+    key: Bytes
+}
+
+pub linear struct SimNode {
+    id: Int,
+    pfx: Bytes,
+    raft: RaftNode,
+    wal: WalStore,
+    kv: Store,
+    alive: Bool,
+    wake_tick: Int
+}
+
+pub linear struct Cluster {
+    count: Int,
+    skip_crc: Bool,
+    n1: SimNode,
+    n2: SimNode,
+    n3: SimNode,
+    n4: SimNode,
+    n5: SimNode
+}
+
+pub linear struct OracleState {
+    leader_by_term: Map(Int, Int),
+    commit_term: Map(Int, Int),
+    commit_cmd: Map(Int, Bytes),
+    history: List(OpRecord),
+    pending_writes: List(PendingWrite),
+    pending_reads: List(PendingRead),
+    next_op_id: Int,
+    next_read_id: Int,
+    next_lease_id: Int,
+    ops_per_key: List(Int)
+}
+
+fn rand_mod(rng_val: Int, modulus: Int) -> Int {
+    if modulus <= 1 {
+        return 0
+    }
+    var r = rng_val
+    if r < 0 {
+        r = 0 -% r
+    }
+    if r < 0 {
+        r = 0
+    }
+    match rem_checked(r, modulus) {
+        ok(v) => {
+            return v
+        }
+        err(_) => {
+            return 0
+        }
+    }
+}
+
+fn next_rng() -> Int with Entropy {
+    return entropy_u64()
+}
+
+fn key_name(k: Int) -> Bytes {
+    if k == 0 {
+        return "k0"
+    }
+    if k == 1 {
+        return "k1"
+    }
+    if k == 2 {
+        return "k2"
+    }
+    if k == 3 {
+        return "k3"
+    }
+    return "k4"
+}
+
+fn val_name(v: Int) -> Bytes {
+    let m = rand_mod(v, 8)
+    if m == 0 {
+        return "v0"
+    }
+    if m == 1 {
+        return "v1"
+    }
+    if m == 2 {
+        return "v2"
+    }
+    if m == 3 {
+        return "v3"
+    }
+    if m == 4 {
+        return "v4"
+    }
+    if m == 5 {
+        return "v5"
+    }
+    if m == 6 {
+        return "v6"
+    }
+    return "v7"
+}
+
+fn node_prefix(tag: read Bytes, id: Int) -> Result(Bytes, Int) {
+    var b = try buf_new(32)
+    errdefer buf_free(take b)
+    if not sim_is_active() {
+        _ = try buf_append_bytes(inout b, "/tmp/rainkv_")
+    }
+    _ = try buf_append_bytes(inout b, read tag)
+    if id == 1 {
+        _ = try buf_append_bytes(inout b, "_n1")
+    } else if id == 2 {
+        _ = try buf_append_bytes(inout b, "_n2")
+    } else if id == 3 {
+        _ = try buf_append_bytes(inout b, "_n3")
+    } else if id == 4 {
+        _ = try buf_append_bytes(inout b, "_n4")
+    } else {
+        _ = try buf_append_bytes(inout b, "_n5")
+    }
+    let out = try WireProto.buf_finish_bytes(read b) else 2
+    buf_free(take b)
+    return ok(out)
+}
+
+fn remove_node_files(pfx: read Bytes) -> Result(Unit, Int) with Files {
+    if sim_is_active() {
+        return ok(())
+    }
+    var b1 = try buf_new(bytes_len(read pfx) + 16)
+    errdefer buf_free(take b1)
+    _ = try buf_append_bytes(inout b1, read pfx)
+    _ = try buf_append_bytes(inout b1, "_wal.log")
+    let p1 = try WireProto.buf_finish_bytes(read b1) else 2
+    buf_free(take b1)
+    _ = file_remove(read p1)
+    var b2 = try buf_new(bytes_len(read pfx) + 16)
+    errdefer buf_free(take b2)
+    _ = try buf_append_bytes(inout b2, read pfx)
+    _ = try buf_append_bytes(inout b2, "_snap.bin")
+    let p2 = try WireProto.buf_finish_bytes(read b2) else 2
+    buf_free(take b2)
+    _ = file_remove(read p2)
+    var b3 = try buf_new(bytes_len(read pfx) + 16)
+    errdefer buf_free(take b3)
+    _ = try buf_append_bytes(inout b3, read pfx)
+    _ = try buf_append_bytes(inout b3, "_tmp.bin")
+    let p3 = try WireProto.buf_finish_bytes(read b3) else 2
+    buf_free(take b3)
+    _ = file_remove(read p3)
+    return ok(())
+}
+
+fn net_new() -> Result(SimNet, Int) {
+    var blocked = try list_new(Int, 36)
+    errdefer list_free(take blocked)
+    var i = 0
+    while i < 36 {
+        _ = try list_push(inout blocked, 0)
+        i = i + 1
+    }
+    var queue = try list_new(NetPacket, 64)
+    errdefer list_free(take queue)
+    return ok(SimNet { blocked: blocked, queue: queue })
+}
+
+fn net_clear(net: inout SimNet) -> Unit {
+    list_clear(inout net.queue)
+}
+
+fn net_free(net: take SimNet) -> Unit {
+    let SimNet { blocked: blocked, queue: queue } = net
+    list_free(take blocked)
+    list_free(take queue)
+}
+
+fn net_set_blocked(net: inout SimNet, from: Int, to: Int, val: Int) -> Result(Unit, Int) {
+    let idx = from *% 6 +% to
+    if idx >= 0 and idx < list_len(read net.blocked) {
+        _ = try list_set(inout net.blocked, idx, val)
+    }
+    return ok(())
+}
+
+fn net_heal_all(net: inout SimNet) -> Result(Unit, Int) {
+    var i = 0
+    while i < list_len(read net.blocked) {
+        _ = try list_set(inout net.blocked, i, 0)
+        i = i + 1
+    }
+    return ok(())
+}
+
+fn net_is_blocked(net: read SimNet, from: Int, to: Int) -> Bool {
+    let idx = from *% 6 +% to
+    if idx < 0 or idx >= list_len(read net.blocked) {
+        return false
+    }
+    match list_get(read net.blocked, idx) {
+        ok(v) => {
+            return v != 0
+        }
+        err(_) => {
+            return false
+        }
+    }
+}
+
+fn net_send(
+    net: inout SimNet,
+    msg: RaftMsg,
+    now_tick: Int,
+    chaos_on: Bool
+) -> Result(Unit, Int) with Entropy {
+    let from = WireProto.raft_msg_from_id(read msg)
+    let to = WireProto.raft_msg_to_id(read msg)
+    if net_is_blocked(read net, from, to) {
+        return ok(())
+    }
+    if list_len(read net.queue) >= 512 {
+        return ok(())
+    }
+    if not chaos_on {
+        _ = try list_push(inout net.queue, NetPacket { deliver_tick: now_tick +% 1, msg: msg })
+        return ok(())
+    }
+    let r = rand_mod(next_rng(), 20)
+    if r == 0 {
+        return ok(())
+    }
+    let d1 = 1 +% rand_mod(next_rng(), 3)
+    if r == 1 and list_len(read net.queue) < 510 {
+        let enc = try WireProto.encode_raft_msg(read msg) else 2
+        let dup = try WireProto.decode_raft_msg(read enc) else 2
+        let d2 = 1 +% rand_mod(next_rng(), 4)
+        _ = try list_push(inout net.queue, NetPacket { deliver_tick: now_tick +% d2, msg: dup })
+    }
+    _ = try list_push(inout net.queue, NetPacket { deliver_tick: now_tick +% d1, msg: msg })
+    return ok(())
+}
+
+fn net_pop_ready(net: inout SimNet, now_tick: Int) -> Result(List(RaftMsg), Int) {
+    var ready = try list_new(RaftMsg, 16)
+    errdefer list_free(take ready)
+    var kept = try list_new(NetPacket, list_len(read net.queue) + 1)
+    errdefer list_free(take kept)
+    var i = 0
+    while i < list_len(read net.queue) {
+        let pkt = try list_get(read net.queue, i)
+        if pkt.deliver_tick <= now_tick {
+            _ = try list_push(inout ready, pkt.msg)
+        } else {
+            _ = try list_push(inout kept, pkt)
+        }
+        i = i + 1
+    }
+    list_clear(inout net.queue)
+    var j = 0
+    while j < list_len(read kept) {
+        let pkt = try list_get(read kept, j)
+        _ = try list_push(inout net.queue, pkt)
+        j = j + 1
+    }
+    list_free(take kept)
+    return ok(ready)
+}
+
+fn sim_node_new(
+    id: Int,
+    tag: read Bytes,
+    peer_count: Int,
+    bugs: BugFlags,
+    skip_crc: Bool,
+    alive: Bool,
+    rng_val: Int
+) -> Result(SimNode, Int) with Files {
+    let pfx = try node_prefix(read tag, id)
+    _ = try remove_node_files(read pfx)
+    var wal = try Wal.wal_open(read pfx, skip_crc) else ERR_TRANSIENT_IO
+    errdefer Wal.wal_close(take wal)
+    let cfg = RaftConfig { id: id, peer_count: peer_count, election_min_ticks: 6, election_max_ticks: 11, heartbeat_ticks: 2, snap_threshold: 12, bugs: bugs }
+    var raft = try Raft.raft_new_from_wal(cfg, read wal, rng_val)
+    errdefer Raft.raft_free(take raft)
+    var kv = try KvStore.kv_new()
+    errdefer KvStore.kv_free(take kv)
+    return ok(SimNode { id: id, pfx: pfx, raft: raft, wal: wal, kv: kv, alive: alive, wake_tick: 0 })
+}
+
+fn sim_node_free(n: take SimNode) -> Unit with Files {
+    let SimNode { id: _, pfx: pfx, raft: raft, wal: wal, kv: kv, alive: _, wake_tick: _ } = n
+    Raft.raft_free(take raft)
+    Wal.wal_close(take wal)
+    KvStore.kv_free(take kv)
+    _ = remove_node_files(read pfx)
+}
+
+fn cluster_new(
+    count: Int,
+    tag: read Bytes,
+    bugs: BugFlags,
+    skip_crc: Bool
+) -> Result(Cluster, Int) with Files, Entropy {
+    var n1 = try sim_node_new(1, read tag, count, bugs, skip_crc, true, next_rng())
+    errdefer sim_node_free(take n1)
+    var n2 = try sim_node_new(2, read tag, count, bugs, skip_crc, true, next_rng())
+    errdefer sim_node_free(take n2)
+    var n3 = try sim_node_new(3, read tag, count, bugs, skip_crc, true, next_rng())
+    errdefer sim_node_free(take n3)
+    var n4 = try sim_node_new(4, read tag, count, bugs, skip_crc, count >= 4, next_rng())
+    errdefer sim_node_free(take n4)
+    var n5 = try sim_node_new(5, read tag, count, bugs, skip_crc, count >= 5, next_rng())
+    errdefer sim_node_free(take n5)
+    return ok(Cluster { count: count, skip_crc: skip_crc, n1: n1, n2: n2, n3: n3, n4: n4, n5: n5 })
+}
+
+fn cluster_free(cl: take Cluster) -> Unit with Files {
+    let Cluster { count: _, skip_crc: _, n1: n1, n2: n2, n3: n3, n4: n4, n5: n5 } = cl
+    sim_node_free(take n5)
+    sim_node_free(take n4)
+    sim_node_free(take n3)
+    sim_node_free(take n2)
+    sim_node_free(take n1)
+}
+
+fn oracle_new() -> Result(OracleState, Int) {
+    var lbt = try map_new(Int, Int, 32)
+    errdefer map_free(take lbt)
+    var ct = try map_new(Int, Int, 64)
+    errdefer map_free(take ct)
+    var cc = try map_new(Int, Bytes, 64)
+    errdefer map_free(take cc)
+    var hist = try list_new(OpRecord, 64)
+    errdefer list_free(take hist)
+    var pw = try list_new(PendingWrite, 32)
+    errdefer list_free(take pw)
+    var pr = try list_new(PendingRead, 32)
+    errdefer list_free(take pr)
+    var opk = try list_new(Int, 8)
+    errdefer list_free(take opk)
+    var i = 0
+    while i < 5 {
+        _ = try list_push(inout opk, 0)
+        i = i + 1
+    }
+    return ok(
+        OracleState { leader_by_term: lbt, commit_term: ct, commit_cmd: cc, history: hist, pending_writes: pw, pending_reads: pr, next_op_id: 1, next_read_id: 1, next_lease_id: 100, ops_per_key: opk }
+    )
+}
+
+fn oracle_free(o: take OracleState) -> Unit {
+    let OracleState { leader_by_term: lbt, commit_term: ct, commit_cmd: cc, history: hist, pending_writes: pw, pending_reads: pr, next_op_id: _, next_read_id: _, next_lease_id: _, ops_per_key: opk } = o
+    map_free(take lbt)
+    map_free(take ct)
+    map_free(take cc)
+    list_free(take hist)
+    list_free(take pw)
+    list_free(take pr)
+    list_free(take opk)
+}
+
+fn record_and_check_commit(orc: inout OracleState, e: read LogEntry) -> Result(Unit, Int) {
+    if map_has(read orc.commit_term, e.index) {
+        let prev_t = try map_get(read orc.commit_term, e.index)
+        let prev_c = try map_get(read orc.commit_cmd, e.index)
+        if prev_t != e.term or not bytes_eq(read prev_c, read e.cmd) {
+            return err(ERR_COMMIT_DURABILITY)
+        }
+        return ok(())
+    }
+    _ = try map_put(inout orc.commit_term, e.index, e.term)
+    let cc = try bytes_clone(read e.cmd)
+    _ = try map_put(inout orc.commit_cmd, e.index, cc)
+    return ok(())
+}
+
+fn complete_pending_write(
+    orc: inout OracleState,
+    idx: Int,
+    term: Int,
+    ares: read ApplyResult,
+    now_tick: Int
+) -> Result(Unit, Int) {
+    var i = 0
+    while i < list_len(read orc.pending_writes) {
+        let pw = try list_get(read orc.pending_writes, i)
+        if pw.log_index == idx and pw.log_term == term {
+            let op = try list_get(read orc.history, pw.op_pos)
+            if not op.completed {
+                var okf = ares.ok_flag
+                if op.kind == OP_CAS {
+                    okf = ares.swapped
+                }
+                let updated = OpRecord { op_id: op.op_id, kind: op.kind, key: op.key, val: op.val, exp_val: op.exp_val, start_tick: op.start_tick, end_tick: now_tick, completed: true, ok_flag: okf, ret_found: ares.found, ret_val: try bytes_clone(read ares.val) }
+                _ = try list_set(inout orc.history, pw.op_pos, updated)
+            }
+        }
+        i = i + 1
+    }
+    return ok(())
+}
+
+fn complete_pending_read(
+    orc: inout OracleState,
+    node_id: Int,
+    req_id: Int,
+    kv: read Store,
+    now_tick: Int
+) -> Result(Unit, Int) {
+    var i = 0
+    while i < list_len(read orc.pending_reads) {
+        let pr = try list_get(read orc.pending_reads, i)
+        if pr.req_id == req_id and pr.node_id == node_id {
+            let op = try list_get(read orc.history, pr.op_pos)
+            if not op.completed {
+                let gr = try KvStore.kv_get(read kv, read pr.key)
+                let updated = OpRecord { op_id: op.op_id, kind: op.kind, key: op.key, val: op.val, exp_val: op.exp_val, start_tick: op.start_tick, end_tick: now_tick, completed: true, ok_flag: true, ret_found: gr.found, ret_val: gr.val }
+                _ = try list_set(inout orc.history, pr.op_pos, updated)
+            }
+        }
+        i = i + 1
+    }
+    return ok(())
+}
+
+fn reboot_sim_node(
+    node: inout SimNode,
+    skip_crc: Bool,
+    now_tick: Int
+) -> Result(Bool, Int) with Files, Entropy {
+    match Wal.wal_reopen_in_place(inout node.wal, skip_crc) {
+        ok(_) => {
+        }
+        err(we) => {
+            if Eq.eq(read we, read WalError.Corrupt) {
+                return err(ERR_CORRUPT_STORE)
+            }
+            if Eq.eq(read we, read WalError.Oom) {
+                return err(2)
+            }
+            node.wake_tick = now_tick +% 1
+            return ok(false)
+        }
+    }
+    _ = try Raft.raft_reset_from_wal(inout node.raft, read node.wal, next_rng())
+    let sd = try Wal.wal_snap_data(read node.wal)
+    let sidx = Wal.wal_snap_index(read node.wal)
+    let sterm = Wal.wal_snap_term(read node.wal)
+    _ = try KvStore.kv_snapshot_restore(inout node.kv, read sd, sidx, sterm)
+    node.alive = true
+    return ok(true)
+}
+
+fn persist_outbox(node: inout SimNode, out: read Outbox) -> Result(Bool, Int) with Files {
+    if Raft.outbox_persist_hs(read out) {
+        let hs = Raft.outbox_hs(read out)
+        match Wal.wal_persist_hard_state(inout node.wal, read hs) {
+            ok(_) => {
+            }
+            err(we) => {
+                if Eq.eq(read we, read WalError.Oom) {
+                    return err(2)
+                }
+                return ok(false)
+            }
+        }
+    }
+    if Raft.outbox_install_snap(read out) {
+        let sidx = Raft.outbox_snap_index(read out)
+        let sterm = Raft.outbox_snap_term(read out)
+        let sdata = try Raft.outbox_snap_data(read out)
+        match Wal.wal_save_snapshot(inout node.wal, sidx, sterm, read sdata) {
+            ok(_) => {
+            }
+            err(we) => {
+                if Eq.eq(read we, read WalError.Oom) {
+                    return err(2)
+                }
+                return ok(false)
+            }
+        }
+    }
+    let trunc = Raft.outbox_truncate_from(read out)
+    let pcnt = Raft.outbox_persist_entry_count(read out)
+    if trunc > 0 or pcnt > 0 {
+        var batch = try list_new(LogEntry, pcnt +% 1)
+        errdefer list_free(take batch)
+        var i = 0
+        while i < pcnt {
+            _ = try list_push(inout batch, try Raft.outbox_persist_entry_at(read out, i))
+            i = i + 1
+        }
+        var ok_w = true
+        match Wal.wal_append_entries(inout node.wal, read batch, trunc) {
+            ok(_) => {
+            }
+            err(we) => {
+                if Eq.eq(read we, read WalError.Oom) {
+                    list_free(take batch)
+                    return err(2)
+                }
+                ok_w = false
+            }
+        }
+        list_free(take batch)
+        if not ok_w {
+            return ok(false)
+        }
+    }
+    return ok(true)
+}
+
+fn maybe_compact_node(node: inout SimNode, snap_threshold: Int) -> Result(Unit, Int) with Files {
+    let applied = KvStore.kv_last_applied(read node.kv)
+    let sidx = Raft.raft_snap_index(read node.raft)
+    if applied -% sidx < snap_threshold {
+        return ok(())
+    }
+    let sterm = Raft.log_term_at(read node.raft, applied)
+    if sterm <= 0 {
+        return ok(())
+    }
+    let sdata = try KvStore.kv_snapshot_encode(read node.kv)
+    match Wal.wal_save_snapshot(inout node.wal, applied, sterm, read sdata) {
+        ok(_) => {
+            _ = try Raft.raft_compact(inout node.raft, applied, sterm, read sdata)
+        }
+        err(we) => {
+            if Eq.eq(read we, read WalError.Oom) {
+                return err(2)
+            }
+        }
+    }
+    return ok(())
+}
+
+fn apply_node_outbox(
+    node: inout SimNode,
+    out: read Outbox,
+    net: inout SimNet,
+    orc: inout OracleState,
+    now_tick: Int,
+    chaos_on: Bool,
+    snap_threshold: Int
+) -> Result(Unit, Int) with Files, Entropy {
+    let persisted = try persist_outbox(inout node, read out)
+    if not persisted {
+        node.alive = false
+        node.wake_tick = now_tick +% 2
+        if sim_is_active() {
+            sim_crash_recover()
+        }
+        return ok(())
+    }
+    let mcnt = Raft.outbox_msg_count(read out)
+    var mi = 0
+    while mi < mcnt {
+        let m = try Raft.outbox_msg_at(read out, mi)
+        _ = try net_send(inout net, m, now_tick, chaos_on)
+        mi = mi + 1
+    }
+    if Raft.outbox_install_snap(read out) {
+        let sidx = Raft.outbox_snap_index(read out)
+        let sterm = Raft.outbox_snap_term(read out)
+        let sdata = try Raft.outbox_snap_data(read out)
+        _ = try KvStore.kv_snapshot_restore(inout node.kv, read sdata, sidx, sterm)
+    }
+    let ccnt = Raft.outbox_committed_count(read out)
+    var ci = 0
+    while ci < ccnt {
+        let e = try Raft.outbox_committed_at(read out, ci)
+        _ = try record_and_check_commit(inout orc, read e)
+        let ares = try KvStore.kv_apply(inout node.kv, e.index, e.term, read e.cmd)
+        _ = try complete_pending_write(inout orc, e.index, e.term, read ares, now_tick)
+        ci = ci + 1
+    }
+    let rcnt = Raft.outbox_ready_read_count(read out)
+    var ri = 0
+    while ri < rcnt {
+        let rid = try Raft.outbox_ready_read_at(read out, ri)
+        _ = try complete_pending_read(inout orc, node.id, rid, read node.kv, now_tick)
+        ri = ri + 1
+    }
+    if snap_threshold > 0 {
+        _ = try maybe_compact_node(inout node, snap_threshold)
+    }
+    return ok(())
+}
+
+fn check_pair_invariants(a: read SimNode, b: read SimNode) -> Result(Unit, Int) {
+    if not a.alive or not b.alive {
+        return ok(())
+    }
+    if Raft.raft_role(read a.raft) == ROLE_LEADER and Raft.raft_role(read b.raft) == ROLE_LEADER {
+        if Raft.raft_term(read a.raft) == Raft.raft_term(read b.raft) {
+            return err(ERR_ELECTION_SAFETY)
+        }
+    }
+    var lo = Raft.raft_snap_index(read a.raft) +% 1
+    let blo = Raft.raft_snap_index(read b.raft) +% 1
+    if blo > lo {
+        lo = blo
+    }
+    var hi = Raft.last_log_index(read a.raft)
+    let bhi = Raft.last_log_index(read b.raft)
+    if bhi < hi {
+        hi = bhi
+    }
+    var idx = lo
+    while idx <= hi {
+        let ta = Raft.log_term_at(read a.raft, idx)
+        let tb = Raft.log_term_at(read b.raft, idx)
+        if ta == tb and ta > 0 {
+            let ea = try Raft.raft_log_entry_at(read a.raft, idx)
+            let eb = try Raft.raft_log_entry_at(read b.raft, idx)
+            if not bytes_eq(read ea.cmd, read eb.cmd) {
+                return err(ERR_LOG_MATCHING)
+            }
+        }
+        idx = idx +% 1
+    }
+    let aa = KvStore.kv_last_applied(read a.kv)
+    let ba = KvStore.kv_last_applied(read b.kv)
+    if aa > 0 and aa == ba {
+        let ha = try KvStore.kv_state_hash(read a.kv)
+        let hb = try KvStore.kv_state_hash(read b.kv)
+        if ha != hb {
+            return err(ERR_STATE_HASH)
+        }
+    }
+    return ok(())
+}
+
+fn check_single_node_invariants(n: read SimNode, orc: inout OracleState) -> Result(Unit, Int) {
+    if not n.alive {
+        return ok(())
+    }
+    if Raft.raft_role(read n.raft) == ROLE_LEADER {
+        let t = Raft.raft_term(read n.raft)
+        if map_has(read orc.leader_by_term, t) {
+            let prev_id = try map_get(read orc.leader_by_term, t)
+            if prev_id != n.id {
+                return err(ERR_ELECTION_SAFETY)
+            }
+        } else {
+            _ = try map_put(inout orc.leader_by_term, t, n.id)
+        }
+    }
+    let sidx = Raft.raft_snap_index(read n.raft)
+    let cidx = Raft.raft_commit_index(read n.raft)
+    var idx = sidx +% 1
+    while idx <= cidx {
+        if map_has(read orc.commit_term, idx) {
+            let ct = try map_get(read orc.commit_term, idx)
+            let cc = try map_get(read orc.commit_cmd, idx)
+            let e = try Raft.raft_log_entry_at(read n.raft, idx)
+            if e.term != ct or not bytes_eq(read e.cmd, read cc) {
+                return err(ERR_COMMIT_DURABILITY)
+            }
+        }
+        idx = idx +% 1
+    }
+    return ok(())
+}
+
+fn verify_cluster_invariants(cl: read Cluster, orc: inout OracleState) -> Result(Unit, Int) {
+    _ = try check_single_node_invariants(read cl.n1, inout orc)
+    _ = try check_single_node_invariants(read cl.n2, inout orc)
+    _ = try check_single_node_invariants(read cl.n3, inout orc)
+    _ = try check_pair_invariants(read cl.n1, read cl.n2)
+    _ = try check_pair_invariants(read cl.n1, read cl.n3)
+    _ = try check_pair_invariants(read cl.n2, read cl.n3)
+    if cl.count >= 5 {
+        _ = try check_single_node_invariants(read cl.n4, inout orc)
+        _ = try check_single_node_invariants(read cl.n5, inout orc)
+        _ = try check_pair_invariants(read cl.n1, read cl.n4)
+        _ = try check_pair_invariants(read cl.n1, read cl.n5)
+        _ = try check_pair_invariants(read cl.n2, read cl.n4)
+        _ = try check_pair_invariants(read cl.n2, read cl.n5)
+        _ = try check_pair_invariants(read cl.n3, read cl.n4)
+        _ = try check_pair_invariants(read cl.n3, read cl.n5)
+        _ = try check_pair_invariants(read cl.n4, read cl.n5)
+    }
+    return ok(())
+}
+
+fn tick_single_node(
+    node: inout SimNode,
+    skip_crc: Bool,
+    out: inout Outbox,
+    net: inout SimNet,
+    orc: inout OracleState,
+    now_tick: Int,
+    chaos_on: Bool,
+    snap_threshold: Int
+) -> Result(Unit, Int) with Files, Entropy {
+    if not node.alive {
+        if now_tick >= node.wake_tick {
+            _ = try reboot_sim_node(inout node, skip_crc, now_tick)
+        }
+        return ok(())
+    }
+    Raft.outbox_clear(inout out)
+    _ = try Raft.raft_tick(inout node.raft, inout out, next_rng())
+    return apply_node_outbox(inout node, read out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+}
+
+fn deliver_msg_to_node(
+    node: inout SimNode,
+    msg: read RaftMsg,
+    out: inout Outbox,
+    net: inout SimNet,
+    orc: inout OracleState,
+    now_tick: Int,
+    chaos_on: Bool,
+    snap_threshold: Int
+) -> Result(Unit, Int) with Files, Entropy {
+    if not node.alive {
+        return ok(())
+    }
+    Raft.outbox_clear(inout out)
+    _ = try Raft.raft_step_msg(inout node.raft, read msg, inout out, next_rng())
+    return apply_node_outbox(inout node, read out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+}
+
+fn step_cluster_tick(
+    cl: inout Cluster,
+    out: inout Outbox,
+    net: inout SimNet,
+    orc: inout OracleState,
+    now_tick: Int,
+    chaos_on: Bool,
+    snap_threshold: Int
+) -> Result(Unit, Int) with Files, Entropy {
+    _ = try tick_single_node(inout cl.n1, cl.skip_crc, inout out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+    _ = try tick_single_node(inout cl.n2, cl.skip_crc, inout out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+    _ = try tick_single_node(inout cl.n3, cl.skip_crc, inout out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+    if cl.count >= 5 {
+        _ = try tick_single_node(inout cl.n4, cl.skip_crc, inout out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+        _ = try tick_single_node(inout cl.n5, cl.skip_crc, inout out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+    }
+    var ready = try net_pop_ready(inout net, now_tick)
+    errdefer list_free(take ready)
+    var i = 0
+    while i < list_len(read ready) {
+        let m = try list_get(read ready, i)
+        let dst = WireProto.raft_msg_to_id(read m)
+        if dst == 1 {
+            _ = try deliver_msg_to_node(inout cl.n1, read m, inout out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+        } else if dst == 2 {
+            _ = try deliver_msg_to_node(inout cl.n2, read m, inout out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+        } else if dst == 3 {
+            _ = try deliver_msg_to_node(inout cl.n3, read m, inout out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+        } else if dst == 4 and cl.count >= 5 {
+            _ = try deliver_msg_to_node(inout cl.n4, read m, inout out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+        } else if dst == 5 and cl.count >= 5 {
+            _ = try deliver_msg_to_node(inout cl.n5, read m, inout out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+        }
+        i = i + 1
+    }
+    list_free(take ready)
+    return ok(())
+}
+
+fn find_alive_leader(cl: read Cluster) -> Int {
+    var best_id = 0
+    var best_term = -1
+    if cl.n1.alive and Raft.raft_role(read cl.n1.raft) == ROLE_LEADER {
+        best_id = 1
+        best_term = Raft.raft_term(read cl.n1.raft)
+    }
+    if cl.n2.alive and Raft.raft_role(read cl.n2.raft) == ROLE_LEADER and Raft.raft_term(read cl.n2.raft) > best_term {
+        best_id = 2
+        best_term = Raft.raft_term(read cl.n2.raft)
+    }
+    if cl.n3.alive and Raft.raft_role(read cl.n3.raft) == ROLE_LEADER and Raft.raft_term(read cl.n3.raft) > best_term {
+        best_id = 3
+        best_term = Raft.raft_term(read cl.n3.raft)
+    }
+    if cl.count >= 5 and cl.n4.alive and Raft.raft_role(read cl.n4.raft) == ROLE_LEADER and Raft.raft_term(read cl.n4.raft) > best_term {
+        best_id = 4
+        best_term = Raft.raft_term(read cl.n4.raft)
+    }
+    if cl.count >= 5 and cl.n5.alive and Raft.raft_role(read cl.n5.raft) == ROLE_LEADER and Raft.raft_term(read cl.n5.raft) > best_term {
+        best_id = 5
+    }
+    return best_id
+}
+
+fn submit_op_on_node(
+    node: inout SimNode,
+    kind: Int,
+    key: read Bytes,
+    val: read Bytes,
+    exp_val: read Bytes,
+    out: inout Outbox,
+    net: inout SimNet,
+    orc: inout OracleState,
+    now_tick: Int,
+    chaos_on: Bool,
+    snap_threshold: Int
+) -> Result(Bool, Int) with Files, Entropy {
+    if not node.alive or Raft.raft_role(read node.raft) != ROLE_LEADER {
+        return ok(false)
+    }
+    Raft.outbox_clear(inout out)
+    if kind == OP_GET {
+        let rid = orc.next_read_id
+        orc.next_read_id = orc.next_read_id +% 1
+        match Raft.raft_request_read_index(inout node.raft, rid, inout out) {
+            ok(_) => {
+                let op_pos = list_len(read orc.history)
+                let oid = orc.next_op_id
+                orc.next_op_id = orc.next_op_id +% 1
+                let rec = OpRecord { op_id: oid, kind: OP_GET, key: try bytes_clone(read key), val: "", exp_val: "", start_tick: now_tick, end_tick: now_tick, completed: false, ok_flag: false, ret_found: false, ret_val: "" }
+                _ = try list_push(inout orc.history, rec)
+                _ = try list_push(
+                    inout orc.pending_reads,
+                    PendingRead { req_id: rid, op_pos: op_pos, node_id: node.id, key: try bytes_clone(read key) }
+                )
+                _ = try apply_node_outbox(inout node, read out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+                return ok(true)
+            }
+            err(_) => {
+                return ok(false)
+            }
+        }
+    }
+    var cmd_bytes = ""
+    if kind == OP_PUT {
+        cmd_bytes = try WireProto.encode_command(read Command.Put(try bytes_clone(read key), try bytes_clone(read val), 0)) else 2
+    } else if kind == OP_DEL {
+        cmd_bytes = try WireProto.encode_command(read Command.Del(try bytes_clone(read key))) else 2
+    } else {
+        let cas = CasCmd { key: try bytes_clone(read key), exp_rev: -1, exp_val: try bytes_clone(read exp_val), new_val: try bytes_clone(read val), lease_id: 0 }
+        cmd_bytes = try WireProto.encode_command(read Command.Cas(cas)) else 2
+    }
+    match Raft.raft_propose(inout node.raft, read cmd_bytes, inout out) {
+        ok(lidx) => {
+            let lterm = Raft.raft_term(read node.raft)
+            let op_pos = list_len(read orc.history)
+            let oid = orc.next_op_id
+            orc.next_op_id = orc.next_op_id +% 1
+            let rec = OpRecord { op_id: oid, kind: kind, key: try bytes_clone(read key), val: try bytes_clone(read val), exp_val: try bytes_clone(read exp_val), start_tick: now_tick, end_tick: now_tick, completed: false, ok_flag: false, ret_found: false, ret_val: "" }
+            _ = try list_push(inout orc.history, rec)
+            _ = try list_push(inout orc.pending_writes, PendingWrite { op_pos: op_pos, log_index: lidx, log_term: lterm })
+            _ = try apply_node_outbox(inout node, read out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+            return ok(true)
+        }
+        err(_) => {
+            return ok(false)
+        }
+    }
+}
+
+fn issue_random_client_op(
+    cl: inout Cluster,
+    out: inout Outbox,
+    net: inout SimNet,
+    orc: inout OracleState,
+    now_tick: Int,
+    chaos_on: Bool,
+    snap_threshold: Int
+) -> Result(Unit, Int) with Files, Entropy {
+    let lid = find_alive_leader(read cl)
+    if lid == 0 {
+        return ok(())
+    }
+    let kidx = rand_mod(next_rng(), 5)
+    let cur_cnt = try list_get(read orc.ops_per_key, kidx)
+    if cur_cnt >= 14 {
+        return ok(())
+    }
+    let key = key_name(kidx)
+    let val = val_name(next_rng())
+    let exp_val = val_name(next_rng())
+    let roll = rand_mod(next_rng(), 10)
+    var kind = OP_PUT
+    if roll < 4 {
+        kind = OP_PUT
+    } else if roll < 7 {
+        kind = OP_GET
+    } else if roll < 9 {
+        kind = OP_CAS
+    } else {
+        kind = OP_DEL
+    }
+    var submitted = false
+    if lid == 1 {
+        submitted = try submit_op_on_node(inout cl.n1, kind, read key, read val, read exp_val, inout out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+    } else if lid == 2 {
+        submitted = try submit_op_on_node(inout cl.n2, kind, read key, read val, read exp_val, inout out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+    } else if lid == 3 {
+        submitted = try submit_op_on_node(inout cl.n3, kind, read key, read val, read exp_val, inout out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+    } else if lid == 4 and cl.count >= 5 {
+        submitted = try submit_op_on_node(inout cl.n4, kind, read key, read val, read exp_val, inout out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+    } else if lid == 5 and cl.count >= 5 {
+        submitted = try submit_op_on_node(inout cl.n5, kind, read key, read val, read exp_val, inout out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+    }
+    if submitted {
+        _ = try list_set(inout orc.ops_per_key, kidx, cur_cnt +% 1)
+    }
+    return ok(())
+}
+
+fn inject_chaos_event(
+    cl: inout Cluster,
+    net: inout SimNet,
+    now_tick: Int
+) -> Result(Unit, Int) with Entropy {
+    let roll = rand_mod(next_rng(), 100)
+    if roll < 8 {
+        let a = 1 +% rand_mod(next_rng(), cl.count)
+        let b = 1 +% rand_mod(next_rng(), cl.count)
+        if a != b {
+            _ = try net_set_blocked(inout net, a, b, 1)
+        }
+    } else if roll < 14 {
+        let iso = 1 +% rand_mod(next_rng(), cl.count)
+        var p = 1
+        while p <= cl.count {
+            if p != iso {
+                _ = try net_set_blocked(inout net, iso, p, 1)
+                _ = try net_set_blocked(inout net, p, iso, 1)
+            }
+            p = p +% 1
+        }
+    } else if roll < 26 {
+        _ = try net_heal_all(inout net)
+    } else if roll < 31 {
+        let victim = 1 +% rand_mod(next_rng(), cl.count)
+        let down = 4 +% rand_mod(next_rng(), 6)
+        if victim == 1 and cl.n1.alive {
+            cl.n1.alive = false
+            cl.n1.wake_tick = now_tick +% down
+            if sim_is_active() {
+                sim_crash_recover()
+            }
+        } else if victim == 2 and cl.n2.alive {
+            cl.n2.alive = false
+            cl.n2.wake_tick = now_tick +% down
+            if sim_is_active() {
+                sim_crash_recover()
+            }
+        } else if victim == 3 and cl.n3.alive {
+            cl.n3.alive = false
+            cl.n3.wake_tick = now_tick +% down
+            if sim_is_active() {
+                sim_crash_recover()
+            }
+        } else if victim == 4 and cl.count >= 5 and cl.n4.alive {
+            cl.n4.alive = false
+            cl.n4.wake_tick = now_tick +% down
+            if sim_is_active() {
+                sim_crash_recover()
+            }
+        } else if victim == 5 and cl.count >= 5 and cl.n5.alive {
+            cl.n5.alive = false
+            cl.n5.wake_tick = now_tick +% down
+            if sim_is_active() {
+                sim_crash_recover()
+            }
+        }
+    }
+    return ok(())
+}
+
+fn all_nodes_converged(cl: read Cluster) -> Result(Bool, Int) {
+    let lid = find_alive_leader(read cl)
+    if lid == 0 {
+        return ok(false)
+    }
+    if not cl.n1.alive or not cl.n2.alive or not cl.n3.alive {
+        return ok(false)
+    }
+    if cl.count >= 5 and (not cl.n4.alive or not cl.n5.alive) {
+        return ok(false)
+    }
+    let c1 = Raft.raft_commit_index(read cl.n1.raft)
+    if c1 <= 0 {
+        return ok(false)
+    }
+    let a1 = KvStore.kv_last_applied(read cl.n1.kv)
+    if a1 != c1 or Raft.last_log_index(read cl.n1.raft) != c1 {
+        return ok(false)
+    }
+    if KvStore.kv_last_applied(read cl.n2.kv) != c1 or KvStore.kv_last_applied(read cl.n3.kv) != c1 {
+        return ok(false)
+    }
+    let h1 = try KvStore.kv_state_hash(read cl.n1.kv)
+    if try KvStore.kv_state_hash(read cl.n2.kv) != h1 {
+        return ok(false)
+    }
+    if try KvStore.kv_state_hash(read cl.n3.kv) != h1 {
+        return ok(false)
+    }
+    if cl.count >= 5 {
+        if KvStore.kv_last_applied(read cl.n4.kv) != c1 or KvStore.kv_last_applied(read cl.n5.kv) != c1 {
+            return ok(false)
+        }
+        if try KvStore.kv_state_hash(read cl.n4.kv) != h1 {
+            return ok(false)
+        }
+        if try KvStore.kv_state_hash(read cl.n5.kv) != h1 {
+            return ok(false)
+        }
+    }
+    return ok(true)
+}
+
+fn wake_all_nodes(cl: inout Cluster, now_tick: Int) -> Unit {
+    if not cl.n1.alive {
+        cl.n1.wake_tick = now_tick
+    }
+    if not cl.n2.alive {
+        cl.n2.wake_tick = now_tick
+    }
+    if not cl.n3.alive {
+        cl.n3.wake_tick = now_tick
+    }
+    if cl.count >= 5 {
+        if not cl.n4.alive {
+            cl.n4.wake_tick = now_tick
+        }
+        if not cl.n5.alive {
+            cl.n5.wake_tick = now_tick
+        }
+    }
+}
+
+fn propose_raw_on_leader(
+    cl: inout Cluster,
+    cmd_bytes: read Bytes,
+    out: inout Outbox,
+    net: inout SimNet,
+    orc: inout OracleState,
+    now_tick: Int,
+    chaos_on: Bool,
+    snap_threshold: Int
+) -> Result(Unit, Int) with Files, Entropy {
+    let lid = find_alive_leader(read cl)
+    if lid == 0 {
+        return ok(())
+    }
+    Raft.outbox_clear(inout out)
+    if lid == 1 {
+        match Raft.raft_propose(inout cl.n1.raft, read cmd_bytes, inout out) {
+            ok(_) => {
+                _ = try apply_node_outbox(inout cl.n1, read out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+            }
+            err(_) => {
+            }
+        }
+    } else if lid == 2 {
+        match Raft.raft_propose(inout cl.n2.raft, read cmd_bytes, inout out) {
+            ok(_) => {
+                _ = try apply_node_outbox(inout cl.n2, read out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+            }
+            err(_) => {
+            }
+        }
+    } else if lid == 3 {
+        match Raft.raft_propose(inout cl.n3.raft, read cmd_bytes, inout out) {
+            ok(_) => {
+                _ = try apply_node_outbox(inout cl.n3, read out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+            }
+            err(_) => {
+            }
+        }
+    } else if lid == 4 and cl.count >= 5 {
+        match Raft.raft_propose(inout cl.n4.raft, read cmd_bytes, inout out) {
+            ok(_) => {
+                _ = try apply_node_outbox(inout cl.n4, read out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+            }
+            err(_) => {
+            }
+        }
+    } else if lid == 5 and cl.count >= 5 {
+        match Raft.raft_propose(inout cl.n5.raft, read cmd_bytes, inout out) {
+            ok(_) => {
+                _ = try apply_node_outbox(inout cl.n5, read out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+            }
+            err(_) => {
+            }
+        }
+    }
+    return ok(())
+}
+
+fn issue_lease_tick_op(
+    cl: inout Cluster,
+    out: inout Outbox,
+    net: inout SimNet,
+    orc: inout OracleState,
+    now_tick: Int,
+    chaos_on: Bool,
+    snap_threshold: Int
+) -> Result(Unit, Int) with Files, Entropy {
+    let phase = rand_mod(now_tick, 30)
+    if phase == 10 {
+        let lid = orc.next_lease_id
+        orc.next_lease_id = orc.next_lease_id +% 1
+        let c1 = try WireProto.encode_command(read Command.LeaseGrant(lid, now_tick +% 12)) else 2
+        _ = try propose_raw_on_leader(inout cl, read c1, inout out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+        let c2 = try WireProto.encode_command(read Command.Put("lease_k", "ephemeral", lid)) else 2
+        _ = try propose_raw_on_leader(inout cl, read c2, inout out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+    } else if phase == 25 {
+        let ce = try WireProto.encode_command(read Command.LeaseExpire(now_tick)) else 2
+        _ = try propose_raw_on_leader(inout cl, read ce, inout out, inout net, inout orc, now_tick, chaos_on, snap_threshold)
+    }
+    return ok(())
+}
+
+pub fn run_cluster_vopr(
+    node_count: Int,
+    tag: read Bytes,
+    chaos_ticks: Int,
+    bugs: BugFlags,
+    skip_crc: Bool
+) -> Result(Int, Int) with Files, Clock, Entropy {
+    var cl = try cluster_new(node_count, read tag, bugs, skip_crc)
+    errdefer cluster_free(take cl)
+    var net = try net_new()
+    errdefer net_free(take net)
+    var orc = try oracle_new()
+    errdefer oracle_free(take orc)
+    var out = try Raft.outbox_new()
+    errdefer Raft.outbox_free(take out)
+    var t = 1
+    while t <= chaos_ticks {
+        _ = clock_now_ms()
+        _ = try inject_chaos_event(inout cl, inout net, t)
+        _ = try step_cluster_tick(inout cl, inout out, inout net, inout orc, t, true, 12)
+        if rand_mod(t, 2) == 0 {
+            _ = try issue_random_client_op(inout cl, inout out, inout net, inout orc, t, true, 12)
+        }
+        _ = try issue_lease_tick_op(inout cl, inout out, inout net, inout orc, t, true, 12)
+        _ = try verify_cluster_invariants(read cl, inout orc)
+        t = t +% 1
+    }
+    _ = try net_heal_all(inout net)
+    wake_all_nodes(inout cl, t)
+    var converged = false
+    var ct = 0
+    while ct < 140 and not converged {
+        _ = try step_cluster_tick(inout cl, inout out, inout net, inout orc, t, false, 12)
+        _ = try verify_cluster_invariants(read cl, inout orc)
+        converged = try all_nodes_converged(read cl)
+        t = t +% 1
+        ct = ct +% 1
+    }
+    let lin_ok = try Linearizability.check_linearizable(read orc.history)
+    let ops_total = list_len(read orc.history)
+    Raft.outbox_free(take out)
+    oracle_free(take orc)
+    net_free(take net)
+    cluster_free(take cl)
+    if not lin_ok {
+        return err(ERR_LINEARIZABILITY)
+    }
+    if not converged and not sim_is_active() {
+        return err(ERR_CONVERGENCE)
+    }
+    return ok(ops_total)
+}
+
+fn is_safety_error(code: Int) -> Bool {
+    return code >= ERR_ELECTION_SAFETY and code <= ERR_CONVERGENCE
+}
+
+test "vopr 3-node and 5-node chaos cluster linearizability and crash recovery" {
+    handle Files with OsFiles {
+        handle Clock with OsClock {
+            handle Entropy with OsEntropy {
+                match run_cluster_vopr(3, "v3", 120, Raft.default_bugs(), false) {
+                    ok(ops3) => {
+                        if not sim_is_active() {
+                            expect(ops3 > 0)
+                        }
+                    }
+                    err(code) => {
+                        expect(not is_safety_error(code))
+                        expect(sim_is_active())
+                    }
+                }
+                match run_cluster_vopr(5, "v5", 120, Raft.default_bugs(), false) {
+                    ok(ops5) => {
+                        if not sim_is_active() {
+                            expect(ops5 > 0)
+                        }
+                    }
+                    err(code) => {
+                        expect(not is_safety_error(code))
+                        expect(sim_is_active())
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run_stale_read_scenario(stale_bug: Bool) -> Result(Bool, Int) with Files, Entropy {
+    let bugs = BugFlags { commit_old_term: false, stale_read_index: stale_bug }
+    var cl = try cluster_new(3, "m_stale", bugs, false)
+    errdefer cluster_free(take cl)
+    var net = try net_new()
+    errdefer net_free(take net)
+    var orc = try oracle_new()
+    errdefer oracle_free(take orc)
+    var out = try Raft.outbox_new()
+    errdefer Raft.outbox_free(take out)
+    var t = 1
+    var old_leader = 0
+    while t <= 60 and old_leader == 0 {
+        _ = try step_cluster_tick(inout cl, inout out, inout net, inout orc, t, false, 0)
+        old_leader = find_alive_leader(read cl)
+        t = t +% 1
+    }
+    expect(old_leader != 0)
+    var wrote_v1 = false
+    if old_leader == 1 {
+        wrote_v1 = try submit_op_on_node(inout cl.n1, OP_PUT, "k0", "v1", "", inout out, inout net, inout orc, t, false, 0)
+    } else if old_leader == 2 {
+        wrote_v1 = try submit_op_on_node(inout cl.n2, OP_PUT, "k0", "v1", "", inout out, inout net, inout orc, t, false, 0)
+    } else {
+        wrote_v1 = try submit_op_on_node(inout cl.n3, OP_PUT, "k0", "v1", "", inout out, inout net, inout orc, t, false, 0)
+    }
+    expect(wrote_v1)
+    var w1 = 0
+    while w1 < 12 {
+        _ = try step_cluster_tick(inout cl, inout out, inout net, inout orc, t, false, 0)
+        t = t +% 1
+        w1 = w1 + 1
+    }
+    var p = 1
+    while p <= 3 {
+        if p != old_leader {
+            _ = try net_set_blocked(inout net, old_leader, p, 1)
+            _ = try net_set_blocked(inout net, p, old_leader, 1)
+        }
+        p = p +% 1
+    }
+    var new_leader = 0
+    var w2 = 0
+    while w2 < 80 and new_leader == 0 {
+        _ = try step_cluster_tick(inout cl, inout out, inout net, inout orc, t, false, 0)
+        let cand = find_alive_leader(read cl)
+        if cand != 0 and cand != old_leader {
+            new_leader = cand
+        }
+        t = t +% 1
+        w2 = w2 + 1
+    }
+    expect(new_leader != 0 and new_leader != old_leader)
+    var wrote_v2 = false
+    if new_leader == 1 {
+        wrote_v2 = try submit_op_on_node(inout cl.n1, OP_PUT, "k0", "v2", "", inout out, inout net, inout orc, t, false, 0)
+    } else if new_leader == 2 {
+        wrote_v2 = try submit_op_on_node(inout cl.n2, OP_PUT, "k0", "v2", "", inout out, inout net, inout orc, t, false, 0)
+    } else {
+        wrote_v2 = try submit_op_on_node(inout cl.n3, OP_PUT, "k0", "v2", "", inout out, inout net, inout orc, t, false, 0)
+    }
+    expect(wrote_v2)
+    var w3 = 0
+    while w3 < 15 {
+        _ = try step_cluster_tick(inout cl, inout out, inout net, inout orc, t, false, 0)
+        t = t +% 1
+        w3 = w3 + 1
+    }
+    if old_leader == 1 {
+        _ = try submit_op_on_node(inout cl.n1, OP_GET, "k0", "", "", inout out, inout net, inout orc, t, false, 0)
+    } else if old_leader == 2 {
+        _ = try submit_op_on_node(inout cl.n2, OP_GET, "k0", "", "", inout out, inout net, inout orc, t, false, 0)
+    } else {
+        _ = try submit_op_on_node(inout cl.n3, OP_GET, "k0", "", "", inout out, inout net, inout orc, t, false, 0)
+    }
+    var w4 = 0
+    while w4 < 5 {
+        _ = try step_cluster_tick(inout cl, inout out, inout net, inout orc, t, false, 0)
+        t = t +% 1
+        w4 = w4 + 1
+    }
+    let lin_ok = try Linearizability.check_linearizable(read orc.history)
+    Raft.outbox_free(take out)
+    oracle_free(take orc)
+    net_free(take net)
+    cluster_free(take cl)
+    return ok(lin_ok)
+}
+
+test "mutation control: stale ReadIndex caught by linearizability oracle" {
+    if not sim_is_active() {
+        handle Files with OsFiles {
+            handle Entropy with OsEntropy {
+                let safe_res = try run_stale_read_scenario(false)
+                expect(safe_res)
+                let buggy_res = try run_stale_read_scenario(true)
+                expect(not buggy_res)
+            }
+        }
+    }
+}
+
+fn run_figure8_scenario(commit_old_bug: Bool) -> Result(Bool, Int) with Files, Entropy {
+    let bugs = BugFlags { commit_old_term: commit_old_bug, stale_read_index: false }
+    var cl = try cluster_new(5, "m_fig8", bugs, false)
+    errdefer cluster_free(take cl)
+    var net = try net_new()
+    errdefer net_free(take net)
+    var orc = try oracle_new()
+    errdefer oracle_free(take orc)
+    var out = try Raft.outbox_new()
+    errdefer Raft.outbox_free(take out)
+    var t = 1
+    let pv1 = RaftMsg.PreVoteReq(VoteReq { from: 1, to: 2, term: 1, last_log_idx: 0, last_log_term: 0 })
+    _ = try deliver_msg_to_node(inout cl.n2, read pv1, inout out, inout net, inout orc, t, false, 0)
+    let rv1a = RaftMsg.RequestVoteReq(VoteReq { from: 1, to: 1, term: 1, last_log_idx: 0, last_log_term: 0 })
+    _ = try deliver_msg_to_node(inout cl.n1, read rv1a, inout out, inout net, inout orc, t, false, 0)
+    var ticks = 0
+    while ticks < 20 and Raft.raft_role(read cl.n1.raft) != ROLE_LEADER {
+        _ = try tick_single_node(inout cl.n1, false, inout out, inout net, inout orc, t, false, 0)
+        var rdy = try net_pop_ready(inout net, t +% 1)
+        errdefer list_free(take rdy)
+        var ri = 0
+        while ri < list_len(read rdy) and Raft.raft_role(read cl.n1.raft) != ROLE_LEADER {
+            let m = try list_get(read rdy, ri)
+            let dst = WireProto.raft_msg_to_id(read m)
+            if dst == 1 {
+                _ = try deliver_msg_to_node(inout cl.n1, read m, inout out, inout net, inout orc, t, false, 0)
+            } else if dst == 2 {
+                _ = try deliver_msg_to_node(inout cl.n2, read m, inout out, inout net, inout orc, t, false, 0)
+            } else if dst == 3 {
+                _ = try deliver_msg_to_node(inout cl.n3, read m, inout out, inout net, inout orc, t, false, 0)
+            }
+            ri = ri + 1
+        }
+        list_free(take rdy)
+        t = t +% 2
+        ticks = ticks + 1
+    }
+    expect_eq(Raft.raft_role(read cl.n1.raft), ROLE_LEADER)
+    net_clear(inout net)
+    let term1 = Raft.raft_term(read cl.n1.raft)
+    let cmd_old = try WireProto.encode_command(read Command.Put("k0", "old_v1", 0)) else 2
+    Raft.outbox_clear(inout out)
+    let old_idx = try Raft.raft_propose(inout cl.n1.raft, read cmd_old, inout out)
+    _ = try apply_node_outbox(inout cl.n1, read out, inout net, inout orc, t, false, 0)
+    var prefix12 = try list_new(LogEntry, 4)
+    errdefer list_free(take prefix12)
+    var p12 = 1
+    while p12 <= old_idx {
+        _ = try list_push(inout prefix12, try Raft.raft_log_entry_at(read cl.n1.raft, p12))
+        p12 = p12 +% 1
+    }
+    let blob12 = try WireProto.encode_entries_blob(read prefix12) else 2
+    list_free(take prefix12)
+    let ae12 = RaftMsg.AppendEntriesReq(
+        AppendReq { from: 1, to: 2, term: term1, prev_idx: 0, prev_term: 0, leader_commit: 0, read_ctx: 0, entries_blob: blob12 }
+    )
+    _ = try deliver_msg_to_node(inout cl.n2, read ae12, inout out, inout net, inout orc, t, false, 0)
+    net_clear(inout net)
+    t = t +% 5
+    var ticks5 = 0
+    while ticks5 < 25 and Raft.raft_role(read cl.n5.raft) != ROLE_LEADER {
+        _ = try tick_single_node(inout cl.n5, false, inout out, inout net, inout orc, t, false, 0)
+        var rdy5 = try net_pop_ready(inout net, t +% 1)
+        errdefer list_free(take rdy5)
+        var k5 = 0
+        while k5 < list_len(read rdy5) and Raft.raft_role(read cl.n5.raft) != ROLE_LEADER {
+            let m = try list_get(read rdy5, k5)
+            let dst = WireProto.raft_msg_to_id(read m)
+            if dst == 5 {
+                _ = try deliver_msg_to_node(inout cl.n5, read m, inout out, inout net, inout orc, t, false, 0)
+            } else if dst == 3 {
+                _ = try deliver_msg_to_node(inout cl.n3, read m, inout out, inout net, inout orc, t, false, 0)
+            } else if dst == 4 {
+                _ = try deliver_msg_to_node(inout cl.n4, read m, inout out, inout net, inout orc, t, false, 0)
+            }
+            k5 = k5 + 1
+        }
+        list_free(take rdy5)
+        t = t +% 2
+        ticks5 = ticks5 + 1
+    }
+    expect_eq(Raft.raft_role(read cl.n5.raft), ROLE_LEADER)
+    let term_s5 = Raft.raft_term(read cl.n5.raft)
+    expect(term_s5 > term1)
+    net_clear(inout net)
+    let cmd_new = try WireProto.encode_command(read Command.Put("k0", "new_v2", 0)) else 2
+    Raft.outbox_clear(inout out)
+    _ = try Raft.raft_propose(inout cl.n5.raft, read cmd_new, inout out)
+    _ = try apply_node_outbox(inout cl.n5, read out, inout net, inout orc, t, false, 0)
+    net_clear(inout net)
+    t = t +% 5
+    let step_down_term = term_s5 +% 1
+    let bump1 = RaftMsg.RequestVoteReq(VoteReq { from: 5, to: 1, term: term_s5, last_log_idx: 0, last_log_term: 0 })
+    _ = try deliver_msg_to_node(inout cl.n1, read bump1, inout out, inout net, inout orc, t, false, 0)
+    net_clear(inout net)
+    var cool = 0
+    while cool < 6 {
+        _ = try tick_single_node(inout cl.n2, false, inout out, inout net, inout orc, t, false, 0)
+        _ = try tick_single_node(inout cl.n3, false, inout out, inout net, inout orc, t, false, 0)
+        net_clear(inout net)
+        t = t +% 1
+        cool = cool + 1
+    }
+    var ticks1b = 0
+    while ticks1b < 40 and (Raft.raft_role(read cl.n1.raft) != ROLE_LEADER or Raft.raft_term(read cl.n1.raft) <= term_s5) {
+        _ = try tick_single_node(inout cl.n1, false, inout out, inout net, inout orc, t, false, 0)
+        var rdy1b = try net_pop_ready(inout net, t +% 1)
+        errdefer list_free(take rdy1b)
+        var k1 = 0
+        while k1 < list_len(read rdy1b) {
+            let m = try list_get(read rdy1b, k1)
+            let dst = WireProto.raft_msg_to_id(read m)
+            if dst == 1 {
+                _ = try deliver_msg_to_node(inout cl.n1, read m, inout out, inout net, inout orc, t, false, 0)
+            } else if dst == 2 {
+                _ = try deliver_msg_to_node(inout cl.n2, read m, inout out, inout net, inout orc, t, false, 0)
+            } else if dst == 3 {
+                _ = try deliver_msg_to_node(inout cl.n3, read m, inout out, inout net, inout orc, t, false, 0)
+            }
+            k1 = k1 + 1
+        }
+        list_free(take rdy1b)
+        t = t +% 2
+        ticks1b = ticks1b + 1
+    }
+    expect_eq(Raft.raft_role(read cl.n1.raft), ROLE_LEADER)
+    let term_s1b = Raft.raft_term(read cl.n1.raft)
+    expect(term_s1b >= step_down_term)
+    net_clear(inout net)
+    var prefix_es = try list_new(LogEntry, 4)
+    errdefer list_free(take prefix_es)
+    var pi = 1
+    while pi <= old_idx {
+        _ = try list_push(inout prefix_es, try Raft.raft_log_entry_at(read cl.n1.raft, pi))
+        pi = pi +% 1
+    }
+    let sblob = try WireProto.encode_entries_blob(read prefix_es) else 2
+    list_free(take prefix_es)
+    let ae_old = RaftMsg.AppendEntriesReq(
+        AppendReq { from: 1, to: 3, term: term_s1b, prev_idx: 0, prev_term: 0, leader_commit: 0, read_ctx: 0, entries_blob: sblob }
+    )
+    _ = try deliver_msg_to_node(inout cl.n3, read ae_old, inout out, inout net, inout orc, t, false, 0)
+    let ack2 = RaftMsg.AppendEntriesResp(
+        AppendResp { from: 2, to: 1, term: term_s1b, success: true, match_idx: old_idx, conflict_term: 0, conflict_idx: 0, read_ctx: 0 }
+    )
+    let ack3 = RaftMsg.AppendEntriesResp(
+        AppendResp { from: 3, to: 1, term: term_s1b, success: true, match_idx: old_idx, conflict_term: 0, conflict_idx: 0, read_ctx: 0 }
+    )
+    _ = try deliver_msg_to_node(inout cl.n1, read ack2, inout out, inout net, inout orc, t, false, 0)
+    _ = try deliver_msg_to_node(inout cl.n1, read ack3, inout out, inout net, inout orc, t, false, 0)
+    net_clear(inout net)
+    cl.n1.alive = false
+    cl.n1.wake_tick = 99999
+    var durability_ok = true
+    var w5 = 0
+    while w5 < 100 and durability_ok {
+        match step_cluster_tick(inout cl, inout out, inout net, inout orc, t, false, 0) {
+            ok(_) => {
+            }
+            err(code) => {
+                if code == ERR_COMMIT_DURABILITY {
+                    durability_ok = false
+                }
+            }
+        }
+        if durability_ok {
+            match verify_cluster_invariants(read cl, inout orc) {
+                ok(_) => {
+                }
+                err(code) => {
+                    if code == ERR_COMMIT_DURABILITY {
+                        durability_ok = false
+                    }
+                }
+            }
+        }
+        t = t +% 1
+        w5 = w5 + 1
+    }
+    Raft.outbox_free(take out)
+    oracle_free(take orc)
+    net_free(take net)
+    cluster_free(take cl)
+    return ok(durability_ok)
+}
+
+test "mutation control: Figure 8 old-term commit bug caught by durability invariant" {
+    if not sim_is_active() {
+        handle Files with OsFiles {
+            handle Entropy with OsEntropy {
+                let safe_ok = try run_figure8_scenario(false)
+                expect(safe_ok)
+                let buggy_ok = try run_figure8_scenario(true)
+                expect(not buggy_ok)
+            }
+        }
+    }
+}
+
+test "mutation control: disabled WAL CRC fails integrity check" {
+    if not sim_is_active() {
+        handle Files with OsFiles {
+            let pfx = "/tmp/rainkv_mut_crc"
+            _ = file_remove("/tmp/rainkv_mut_crc_wal.log")
+            _ = file_remove("/tmp/rainkv_mut_crc_snap.bin")
+            _ = file_remove("/tmp/rainkv_mut_crc_tmp.bin")
+            with var w = try Wal.wal_open(read pfx, false) else 1 {
+                var batch = try list_new(LogEntry, 2) else 2
+                errdefer list_free(take batch)
+                _ = try list_push(inout batch, LogEntry { index: 1, term: 1, cmd: "GOOD_PAYLOAD" }) else 3
+                _ = try Wal.wal_append_entries(inout w, read batch, 0) else 4
+                list_free(take batch)
+            } close Wal.wal_close(take w)
+            let raw = try file_read("/tmp/rainkv_mut_crc_wal.log") else 5
+            let sl = try bytes_slice(read raw, 0, bytes_len(read raw)) else 6
+            let slen = slice_len(sl)
+            expect(slen > 20)
+            var mut_buf = try buf_new(slen) else 7
+            errdefer buf_free(take mut_buf)
+            var i = 0
+            while i < slen {
+                let b = sl[i] & 0xFF
+                if i == slen - 1 {
+                    _ = try buf_push_byte(inout mut_buf, (b ^ 0xFF) & 0xFF) else 9
+                } else {
+                    _ = try buf_push_byte(inout mut_buf, b) else 9
+                }
+                i = i + 1
+            }
+            _ = try file_write_buf("/tmp/rainkv_mut_crc_wal.log", read mut_buf) else 10
+            buf_free(take mut_buf)
+            with var w_skip = try Wal.wal_open(read pfx, true) else 11 {
+                expect_eq(Wal.wal_entry_count(read w_skip), 1)
+                let e = try Wal.wal_entry_at(read w_skip, 0) else 12
+                expect(not bytes_eq(read e.cmd, "GOOD_PAYLOAD"))
+            } close Wal.wal_close(take w_skip)
+            with var w_safe = try Wal.wal_open(read pfx, false) else 13 {
+                expect_eq(Wal.wal_entry_count(read w_safe), 0)
+            } close Wal.wal_close(take w_safe)
+            _ = file_remove("/tmp/rainkv_mut_crc_wal.log")
+            _ = file_remove("/tmp/rainkv_mut_crc_snap.bin")
+            _ = file_remove("/tmp/rainkv_mut_crc_tmp.bin")
+        }
+    }
+}
