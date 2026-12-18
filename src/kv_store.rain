@@ -396,8 +396,34 @@ pub fn kv_last_applied(s: read Store) -> Int {
     return s.last_applied
 }
 
+pub fn kv_last_applied_term(s: read Store) -> Int {
+    return s.last_applied_term
+}
+
 pub fn kv_revision(s: read Store) -> Int {
     return s.revision
+}
+
+pub fn kv_watch_count(s: read Store) -> Int {
+    return list_len(read s.watches)
+}
+
+pub fn kv_watch_at(s: read Store, pos: Int) -> Result(WatchEvent, Int) {
+    return list_get(read s.watches, pos)
+}
+
+pub fn kv_watches_since(s: read Store, from_rev: Int) -> Result(List(WatchEvent), Int) {
+    var out = try list_new(WatchEvent, 16)
+    errdefer list_free(take out)
+    var i = 0
+    while i < list_len(read s.watches) {
+        let ev = try list_get(read s.watches, i)
+        if ev.rev >= from_rev {
+            _ = try list_push(inout out, ev)
+        }
+        i = i + 1
+    }
+    return ok(out)
 }
 
 pub fn kv_state_hash(s: read Store) -> Result(Int, Int) {

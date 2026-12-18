@@ -910,6 +910,14 @@ pub fn raft_compact(n: inout RaftNode, snap_index: Int, snap_term: Int, data: re
     return ok(())
 }
 
+pub fn raft_id(n: read RaftNode) -> Int {
+    return n.cfg.id
+}
+
+pub fn raft_peer_count(n: read RaftNode) -> Int {
+    return n.cfg.peer_count
+}
+
 pub fn raft_role(n: read RaftNode) -> Int {
     return n.role
 }

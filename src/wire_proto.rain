@@ -591,9 +591,26 @@ pub fn encode_raft_msg(msg: read RaftMsg) -> Result(Bytes, ProtoError) {
     return ok(out)
 }
 
-pub fn decode_raft_msg(raw: read Bytes) -> Result(RaftMsg, ProtoError) {
-    let total = bytes_len(read raw)
-    let sl = try bytes_slice(read raw, 0, total) else ProtoError.Truncated
+pub fn peek_rpc_frame_len[r](sl: Slice(r)) -> Result(Int, ProtoError) {
+    let slen = slice_len(sl)
+    if slen < 16 {
+        return err(ProtoError.Truncated)
+    }
+    let hdr = try wire_decode(RpcFrameHdr, sl[0 .. 16]) else ProtoError.Truncated
+    if hdr.magic != RPC_MAGIC or hdr.version != PROTO_VER {
+        return err(ProtoError.BadMagic)
+    }
+    let plen = hdr.payload_len
+    if plen < 0 or plen > 16777216 {
+        return err(ProtoError.BadMagic)
+    }
+    if plen > slen - 16 {
+        return err(ProtoError.Truncated)
+    }
+    return ok(16 +% plen)
+}
+
+pub fn decode_raft_msg_slice[r](sl: Slice(r)) -> Result(RaftMsg, ProtoError) {
     let slen = slice_len(sl)
     if slen < 16 {
         return err(ProtoError.Truncated)
@@ -607,6 +624,9 @@ pub fn decode_raft_msg(raw: read Bytes) -> Result(RaftMsg, ProtoError) {
         return err(ProtoError.Truncated)
     }
     let pend = 16 + plen
+    if pend > slice_len(sl) {
+        return err(ProtoError.Truncated)
+    }
     let psl = sl[16 .. pend]
     if Crc32.checksum_slice(psl) != hdr.crc32 {
         return err(ProtoError.BadCrc)
@@ -684,6 +704,12 @@ pub fn decode_raft_msg(raw: read Bytes) -> Result(RaftMsg, ProtoError) {
         )
     }
     return err(ProtoError.InvalidTag)
+}
+
+pub fn decode_raft_msg(raw: read Bytes) -> Result(RaftMsg, ProtoError) {
+    let total = bytes_len(read raw)
+    let sl = try bytes_slice(read raw, 0, total) else ProtoError.Truncated
+    return decode_raft_msg_slice(sl)
 }
 
 test "wire_proto command, entries, and raft rpc round-trips plus crc tamper rejection" {
