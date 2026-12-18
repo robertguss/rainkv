@@ -1,0 +1,4 @@
+[package]
+name = "rainkv"
+version = "0.1.0-dev"
+src_dir = "src"

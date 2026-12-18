@@ -1,0 +1,39 @@
+module Main
+
+import std.Cli
+
+fn print_usage() -> Unit with Stdio {
+    _ = stdio_write("rainkv 0.1.0-dev — Raft consensus KV & coordination engine (built in Rain 0.10.0)")
+}
+
+fn run_cli() -> Result(Int, Int) with Env, Stdio {
+    let argv = try Cli.collect_args() else 2
+    errdefer list_free(take argv)
+    if Cli.positional_count(read argv) == 0 {
+        print_usage()
+        list_free(take argv)
+        return ok(0)
+    }
+    print_usage()
+    list_free(take argv)
+    return ok(0)
+}
+
+fn main() -> Int {
+    handle Env with OsEnv {
+        handle Stdio with OsStdio {
+            match run_cli() {
+                ok(code) => {
+                    return code
+                }
+                err(code) => {
+                    return code
+                }
+            }
+        }
+    }
+}
+
+test "rainkv starter smoke" {
+    expect_eq(1 + 1, 2)
+}
