@@ -1,0 +1,868 @@
+module Cli
+
+import std.Http
+import std.Json
+import std.Url
+import std.Str
+import WireProto
+import Node
+
+pub const RAINKV_VERSION: Bytes = "rainkv 0.1.0-dev"
+
+pub fn collect_os_args() -> Result(List(Bytes), Int) with Env {
+    let n = args_count()
+    var out = try list_new(Bytes, n +% 2)
+    errdefer list_free(take out)
+    var i = 0
+    while i < n {
+        let a = try args_get(i)
+        _ = try list_push(inout out, a)
+        i = i + 1
+    }
+    return ok(out)
+}
+
+fn is_value_opt(vo: read List(Bytes), tok: read Bytes) -> Bool {
+    var i = 0
+    while i < list_len(read vo) {
+        match list_get(read vo, i) {
+            ok(k) => {
+                if bytes_eq(read k, read tok) {
+                    return true
+                }
+            }
+            err(_) => {
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn cli_has_flag(args: read List(Bytes), vo: read List(Bytes), flag: read Bytes) -> Bool {
+    var i = 1
+    let n = list_len(read args)
+    while i < n {
+        match list_get(read args, i) {
+            ok(a) => {
+                if bytes_eq(read a, "--") {
+                    return false
+                }
+                if bytes_eq(read a, read flag) {
+                    return true
+                }
+                if is_value_opt(read vo, read a) {
+                    i = i +% 2
+                } else {
+                    i = i +% 1
+                }
+            }
+            err(_) => {
+                return false
+            }
+        }
+    }
+    return false
+}
+
+fn cli_get_opt(args: read List(Bytes), vo: read List(Bytes), key: read Bytes) -> Result(Bytes, Int) {
+    var eq_pfx = try buf_new(bytes_len(read key) +% 2)
+    errdefer buf_free(take eq_pfx)
+    _ = try buf_append_bytes(inout eq_pfx, read key)
+    _ = try buf_push_byte(inout eq_pfx, '=')
+    let eq_b = try WireProto.buf_finish_bytes(read eq_pfx) else 2
+    buf_free(take eq_pfx)
+    let eq_sl = try bytes_slice(read eq_b, 0, bytes_len(read eq_b))
+    var i = 1
+    let n = list_len(read args)
+    while i < n {
+        let a = try list_get(read args, i)
+        if bytes_eq(read a, "--") {
+            return err(1)
+        }
+        if bytes_eq(read a, read key) {
+            if i +% 1 < n {
+                return list_get(read args, i +% 1)
+            }
+            return err(1)
+        }
+        let asl = try bytes_slice(read a, 0, bytes_len(read a))
+        match Str.strip_prefix(asl, eq_sl) {
+            ok(rest) => {
+                return bytes_from_slice(rest)
+            }
+            err(_) => {
+            }
+        }
+        if is_value_opt(read vo, read a) {
+            i = i +% 2
+        } else {
+            i = i +% 1
+        }
+    }
+    return err(1)
+}
+
+fn cli_pos_count(args: read List(Bytes), vo: read List(Bytes)) -> Int {
+    var cnt = 0
+    var i = 1
+    let n = list_len(read args)
+    var after_dd = false
+    while i < n {
+        match list_get(read args, i) {
+            ok(a) => {
+                if not after_dd and bytes_eq(read a, "--") {
+                    after_dd = true
+                    i = i +% 1
+                } else if after_dd {
+                    cnt = cnt +% 1
+                    i = i +% 1
+                } else if is_value_opt(read vo, read a) {
+                    i = i +% 2
+                } else {
+                    match bytes_slice(read a, 0, bytes_len(read a)) {
+                        ok(asl) => {
+                            if not Str.starts_with(asl, str_slice("-")) {
+                                cnt = cnt +% 1
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                    i = i +% 1
+                }
+            }
+            err(_) => {
+                return cnt
+            }
+        }
+    }
+    return cnt
+}
+
+fn cli_pos_at(args: read List(Bytes), vo: read List(Bytes), target: Int) -> Result(Bytes, Int) {
+    var cnt = 0
+    var i = 1
+    let n = list_len(read args)
+    var after_dd = false
+    while i < n {
+        let a = try list_get(read args, i)
+        if not after_dd and bytes_eq(read a, "--") {
+            after_dd = true
+            i = i +% 1
+        } else if after_dd {
+            if cnt == target {
+                return ok(a)
+            }
+            cnt = cnt +% 1
+            i = i +% 1
+        } else if is_value_opt(read vo, read a) {
+            i = i +% 2
+        } else {
+            let asl = try bytes_slice(read a, 0, bytes_len(read a))
+            if not Str.starts_with(asl, str_slice("-")) {
+                if cnt == target {
+                    return ok(a)
+                }
+                cnt = cnt +% 1
+            }
+            i = i +% 1
+        }
+    }
+    return err(1)
+}
+
+fn parse_int_bytes(b: read Bytes) -> Result(Int, Int) {
+    let sl = try bytes_slice(read b, 0, bytes_len(read b))
+    return slice_parse_int(sl)
+}
+
+fn build_value_opts() -> Result(List(Bytes), Int) {
+    var vo = try list_new(Bytes, 16)
+    errdefer list_free(take vo)
+    _ = try list_push(inout vo, "--id")
+    _ = try list_push(inout vo, "--data")
+    _ = try list_push(inout vo, "--peer")
+    _ = try list_push(inout vo, "--http")
+    _ = try list_push(inout vo, "--tick-ms")
+    _ = try list_push(inout vo, "--snap-threshold")
+    _ = try list_push(inout vo, "--lease")
+    _ = try list_push(inout vo, "--endpoints")
+    _ = try list_push(inout vo, "--limit")
+    _ = try list_push(inout vo, "--expected-rev")
+    _ = try list_push(inout vo, "--ttl-ms")
+    _ = try list_push(inout vo, "--from-rev")
+    _ = try list_push(inout vo, "--count")
+    return ok(vo)
+}
+
+pub fn collect_all_options(args: read List(Bytes), key: read Bytes) -> Result(List(Bytes), Int) {
+    var out = try list_new(Bytes, 8)
+    errdefer list_free(take out)
+    var eq_pfx = try buf_new(bytes_len(read key) +% 2)
+    errdefer buf_free(take eq_pfx)
+    _ = try buf_append_bytes(inout eq_pfx, read key)
+    _ = try buf_push_byte(inout eq_pfx, '=')
+    let eq_b = try WireProto.buf_finish_bytes(read eq_pfx) else 2
+    buf_free(take eq_pfx)
+    let eq_sl = try bytes_slice(read eq_b, 0, bytes_len(read eq_b))
+    var i = 1
+    let n = list_len(read args)
+    while i < n {
+        let a = try list_get(read args, i)
+        if bytes_eq(read a, "--") {
+            break
+        }
+        if bytes_eq(read a, read key) {
+            if i +% 1 < n {
+                let v = try list_get(read args, i +% 1)
+                _ = try list_push(inout out, v)
+                i = i +% 2
+            } else {
+                list_free(take out)
+                return err(1)
+            }
+        } else {
+            let asl = try bytes_slice(read a, 0, bytes_len(read a))
+            match Str.strip_prefix(asl, eq_sl) {
+                ok(rest) => {
+                    let v = try bytes_from_slice(rest)
+                    _ = try list_push(inout out, v)
+                }
+                err(_) => {
+                }
+            }
+            i = i +% 1
+        }
+    }
+    return ok(out)
+}
+
+pub fn split_endpoints(csv: read Bytes) -> Result(List(Bytes), Int) {
+    var out = try list_new(Bytes, 8)
+    errdefer list_free(take out)
+    let sl = try bytes_slice(read csv, 0, bytes_len(read csv))
+    let slen = slice_len(sl)
+    var start = 0
+    while start < slen {
+        var end = slen
+        match Str.find_byte(sl, ',', start) {
+            ok(pos) => {
+                end = pos
+            }
+            err(_) => {
+            }
+        }
+        if start >= 0 and start <= end and end <= slice_len(sl) {
+            let seg = Str.trim(sl[start .. end])
+            if slice_len(seg) > 0 {
+                let ep = try bytes_from_slice(seg)
+                _ = try list_push(inout out, ep)
+            }
+        }
+        start = end +% 1
+    }
+    if list_len(read out) == 0 {
+        _ = try list_push(inout out, "127.0.0.1:8001")
+    }
+    return ok(out)
+}
+
+fn strip_http_scheme(ep: read Bytes) -> Result(Bytes, Int) {
+    let sl = try bytes_slice(read ep, 0, bytes_len(read ep))
+    match Str.strip_prefix(sl, str_slice("http://")) {
+        ok(rest) => {
+            return bytes_from_slice(rest)
+        }
+        err(_) => {
+            return bytes_clone(read ep)
+        }
+    }
+}
+
+pub fn extract_json_leader(body: read Bytes) -> Result(Bytes, Int) {
+    let sl = try bytes_slice(read body, 0, bytes_len(read body))
+    var doc = try Json.parse(sl) else 1
+    errdefer Json.free_doc(take doc)
+    let root = Json.root_idx(read doc)
+    let idx = try Json.obj_get(read doc, root, "leader") else 1
+    let v = try Json.get_node(read doc, idx) else 1
+    var out = ""
+    var ok_s = false
+    match v {
+        JsonVal.JStr(s) => {
+            out = s
+            ok_s = true
+        }
+        _ => {
+        }
+    }
+    Json.free_doc(take doc)
+    if not ok_s or bytes_len(read out) == 0 {
+        return err(1)
+    }
+    return ok(out)
+}
+
+fn request_cluster(
+    endpoints: read List(Bytes),
+    method: read Bytes,
+    target: read Bytes,
+    body: read Bytes,
+    out_body: inout ByteBuf
+) -> Result(Int, Int) with Net, Clock {
+    var hdrs = try list_new(HttpHeader, 2)
+    errdefer list_free(take hdrs)
+    if bytes_len(read body) > 0 {
+        _ = try list_push(inout hdrs, HttpHeader { name: "Content-Type", val: "application/json" })
+    }
+    let ecnt = list_len(read endpoints)
+    var round = 0
+    while round < 12 {
+        var ei = 0
+        while ei < ecnt {
+            let raw_ep = try list_get(read endpoints, ei)
+            var cur_ep = try strip_http_scheme(read raw_ep)
+            var hops = 0
+            while hops < 4 {
+                match Node.parse_host_port(read cur_ep) {
+                    ok(hp) => {
+                        buf_clear(inout out_body)
+                        match Http.request_with_headers(read hp.host, hp.port, read method, read target, read hdrs, read body, 2097152, inout out_body) {
+                            ok(status) => {
+                                if status == 307 {
+                                    let bstr = try WireProto.buf_finish_bytes(read out_body) else 2
+                                    match extract_json_leader(read bstr) {
+                                        ok(ldr) => {
+                                            cur_ep = try strip_http_scheme(read ldr)
+                                            hops = hops +% 1
+                                        }
+                                        err(_) => {
+                                            break
+                                        }
+                                    }
+                                } else if status == 503 {
+                                    break
+                                } else {
+                                    list_free(take hdrs)
+                                    return ok(status)
+                                }
+                            }
+                            err(_) => {
+                                break
+                            }
+                        }
+                    }
+                    err(_) => {
+                        break
+                    }
+                }
+            }
+            ei = ei +% 1
+        }
+        clock_sleep_ms(100)
+        round = round +% 1
+    }
+    list_free(take hdrs)
+    return err(1)
+}
+
+fn encode_kv_target(key: read Bytes) -> Result(Bytes, Int) {
+    var b = try buf_new(16 +% bytes_len(read key) *% 3)
+    errdefer buf_free(take b)
+    _ = try buf_append_bytes(inout b, "/v1/kv/")
+    let ksl = try bytes_slice(read key, 0, bytes_len(read key))
+    _ = try Url.percent_encode(ksl, inout b) else 2
+    let out = try WireProto.buf_finish_bytes(read b) else 2
+    buf_free(take b)
+    return ok(out)
+}
+
+fn encode_query_target(base: read Bytes, prefix: read Bytes, extra_k: read Bytes, extra_v: Int) -> Result(Bytes, Int) {
+    var b = try buf_new(32 +% bytes_len(read prefix) *% 3)
+    errdefer buf_free(take b)
+    _ = try buf_append_bytes(inout b, read base)
+    _ = try buf_append_bytes(inout b, "?prefix=")
+    let psl = try bytes_slice(read prefix, 0, bytes_len(read prefix))
+    _ = try Url.percent_encode(psl, inout b) else 2
+    if bytes_len(read extra_k) > 0 {
+        _ = try buf_push_byte(inout b, '&')
+        _ = try buf_append_bytes(inout b, read extra_k)
+        _ = try buf_push_byte(inout b, '=')
+        _ = try buf_append_int(inout b, extra_v)
+    }
+    let out = try WireProto.buf_finish_bytes(read b) else 2
+    buf_free(take b)
+    return ok(out)
+}
+
+fn encode_put_json(val: read Bytes, lease_id: Int) -> Result(Bytes, Int) {
+    var doc = try Json.new_doc() else 2
+    errdefer Json.free_doc(take doc)
+    let vi = try Json.add_str(inout doc, read val) else 2
+    let li = try Json.add_int(inout doc, lease_id) else 2
+    var ents = try list_new(JsonEntry, 2)
+    errdefer list_free(take ents)
+    _ = try list_push(inout ents, JsonEntry { key: "value", val_idx: vi })
+    _ = try list_push(inout ents, JsonEntry { key: "lease_id", val_idx: li })
+    let root = try Json.add_obj(inout doc, read ents) else 2
+    list_free(take ents)
+    _ = try Json.set_root(inout doc, root) else 2
+    var b = try buf_new(64)
+    errdefer buf_free(take b)
+    _ = try Json.encode(read doc, inout b) else 2
+    let out = try WireProto.buf_finish_bytes(read b) else 2
+    buf_free(take b)
+    Json.free_doc(take doc)
+    return ok(out)
+}
+
+fn encode_cas_json(key: read Bytes, exp_rev: Int, exp_val: read Bytes, new_val: read Bytes, lease_id: Int) -> Result(Bytes, Int) {
+    var doc = try Json.new_doc() else 2
+    errdefer Json.free_doc(take doc)
+    let ki = try Json.add_str(inout doc, read key) else 2
+    let vi = try Json.add_str(inout doc, read new_val) else 2
+    let li = try Json.add_int(inout doc, lease_id) else 2
+    var ents = try list_new(JsonEntry, 6)
+    errdefer list_free(take ents)
+    _ = try list_push(inout ents, JsonEntry { key: "key", val_idx: ki })
+    _ = try list_push(inout ents, JsonEntry { key: "value", val_idx: vi })
+    _ = try list_push(inout ents, JsonEntry { key: "lease_id", val_idx: li })
+    if exp_rev >= 0 {
+        let ri = try Json.add_int(inout doc, exp_rev) else 2
+        _ = try list_push(inout ents, JsonEntry { key: "expected_rev", val_idx: ri })
+    } else {
+        let ei = try Json.add_str(inout doc, read exp_val) else 2
+        _ = try list_push(inout ents, JsonEntry { key: "expected_value", val_idx: ei })
+    }
+    let root = try Json.add_obj(inout doc, read ents) else 2
+    list_free(take ents)
+    _ = try Json.set_root(inout doc, root) else 2
+    var b = try buf_new(128)
+    errdefer buf_free(take b)
+    _ = try Json.encode(read doc, inout b) else 2
+    let out = try WireProto.buf_finish_bytes(read b) else 2
+    buf_free(take b)
+    Json.free_doc(take doc)
+    return ok(out)
+}
+
+fn encode_ttl_json(ttl_ms: Int) -> Result(Bytes, Int) {
+    var doc = try Json.new_doc() else 2
+    errdefer Json.free_doc(take doc)
+    let ti = try Json.add_int(inout doc, ttl_ms) else 2
+    var ents = try list_new(JsonEntry, 2)
+    errdefer list_free(take ents)
+    _ = try list_push(inout ents, JsonEntry { key: "ttl_ms", val_idx: ti })
+    let root = try Json.add_obj(inout doc, read ents) else 2
+    list_free(take ents)
+    _ = try Json.set_root(inout doc, root) else 2
+    var b = try buf_new(32)
+    errdefer buf_free(take b)
+    _ = try Json.encode(read doc, inout b) else 2
+    let out = try WireProto.buf_finish_bytes(read b) else 2
+    buf_free(take b)
+    Json.free_doc(take doc)
+    return ok(out)
+}
+
+fn cmd_server(
+    args: read List(Bytes),
+    vo: read List(Bytes)
+) -> Result(Int, Int) with Net, Files, Clock, Entropy, Signal, Stdio {
+    let id_s = try cli_get_opt(read args, read vo, "--id")
+    let id = try parse_int_bytes(read id_s)
+    let data_dir = try cli_get_opt(read args, read vo, "--data")
+    let http_s = try cli_get_opt(read args, read vo, "--http")
+    let http_hp = try Node.parse_host_port(read http_s)
+    var tick_ms = 50
+    match cli_get_opt(read args, read vo, "--tick-ms") {
+        ok(ts) => {
+            tick_ms = try parse_int_bytes(read ts)
+        }
+        err(_) => {
+        }
+    }
+    var snap_threshold = 256
+    match cli_get_opt(read args, read vo, "--snap-threshold") {
+        ok(ss) => {
+            snap_threshold = try parse_int_bytes(read ss)
+        }
+        err(_) => {
+        }
+    }
+    var raw_peers = try collect_all_options(read args, "--peer")
+    errdefer list_free(take raw_peers)
+    if list_len(read raw_peers) == 0 {
+        list_free(take raw_peers)
+        _ = stdio_write_err("error: at least one --peer is required")
+        return ok(1)
+    }
+    var peers = try list_new(PeerEndpoint, list_len(read raw_peers) +% 1)
+    errdefer list_free(take peers)
+    var my_raft_host = ""
+    var my_raft_port = 0
+    var i = 0
+    while i < list_len(read raw_peers) {
+        let spec = try list_get(read raw_peers, i)
+        let pe = try Node.parse_peer_spec(read spec)
+        if pe.id == id {
+            my_raft_host = try bytes_clone(read pe.raft_host)
+            my_raft_port = pe.raft_port
+            _ = try list_push(
+                inout peers,
+                PeerEndpoint { id: pe.id, raft_host: pe.raft_host, raft_port: pe.raft_port, http_host: try bytes_clone(read http_hp.host), http_port: http_hp.port }
+            )
+        } else {
+            _ = try list_push(inout peers, pe)
+        }
+        i = i + 1
+    }
+    list_free(take raw_peers)
+    if my_raft_port <= 0 {
+        list_free(take peers)
+        _ = stdio_write_err("error: --id must match one of the --peer specs")
+        return ok(1)
+    }
+    let cfg = Node.node_config_new(id, data_dir, my_raft_host, my_raft_port, http_hp.host, http_hp.port, tick_ms, snap_threshold, take peers)
+    _ = try Node.run_node(take cfg)
+    return ok(0)
+}
+
+fn cmd_watch(
+    endpoints: read List(Bytes),
+    prefix: read Bytes,
+    from_rev: Int,
+    max_count: Int
+) -> Result(Int, Int) with Net, Clock, Signal, Stdio {
+    _ = signal_listen(2)
+    _ = signal_listen(15)
+    let target = try encode_query_target("/v1/watch", read prefix, "from_rev", from_rev)
+    let raw_ep = try list_get(read endpoints, 0)
+    let clean_ep = try strip_http_scheme(read raw_ep)
+    let hp = try Node.parse_host_port(read clean_ep)
+    var stream = try tcp_connect(read hp.host, hp.port)
+    errdefer tcp_close_stream(take stream)
+    _ = tcp_set_timeout(read stream, 250)
+    var req = try buf_new(256)
+    errdefer buf_free(take req)
+    _ = try buf_append_bytes(inout req, "GET ")
+    _ = try buf_append_bytes(inout req, read target)
+    _ = try buf_append_bytes(inout req, " HTTP/1.1\r\nHost: ")
+    _ = try buf_append_bytes(inout req, read clean_ep)
+    _ = try buf_append_bytes(inout req, "\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n")
+    _ = try tcp_send_buf(read stream, read req)
+    buf_free(take req)
+    var rbuf = try buf_new(4096)
+    errdefer buf_free(take rbuf)
+    var header_done = false
+    var seen = 0
+    var running = true
+    while running and signal_poll() == 0 {
+        if max_count > 0 and seen >= max_count {
+            break
+        }
+        var consumed = true
+        while consumed and running {
+            consumed = false
+            if buf_len(read rbuf) > 0 {
+                let sl = try buf_slice(read rbuf, 0, buf_len(read rbuf))
+                if not header_done {
+                    match Str.find(sl, str_slice("\r\n\r\n"), 0) {
+                        ok(hpos) => {
+                            let skip_n = hpos +% 4
+                            _ = buf_consume_front(inout rbuf, skip_n)
+                            header_done = true
+                            consumed = true
+                        }
+                        err(_) => {
+                        }
+                    }
+                } else {
+                    match Str.find_byte(sl, '\n', 0) {
+                        ok(nl) => {
+                            var line_end = nl
+                            if line_end > 0 and line_end <= slice_len(sl) {
+                                let prev = sl[line_end - 1]
+                                if prev == '\r' {
+                                    line_end = line_end - 1
+                                }
+                            }
+                            if line_end >= 0 and line_end <= slice_len(sl) {
+                                let lsl = sl[0 .. line_end]
+                                match Str.strip_prefix(lsl, str_slice("data: ")) {
+                                    ok(payload) => {
+                                        let pbytes = try bytes_from_slice(payload)
+                                        _ = stdio_write(read pbytes)
+                                        seen = seen +% 1
+                                        if max_count > 0 and seen >= max_count {
+                                            running = false
+                                        }
+                                    }
+                                    err(_) => {
+                                    }
+                                }
+                            }
+                            _ = buf_consume_front(inout rbuf, nl +% 1)
+                            consumed = true
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+            }
+        }
+        if running {
+            match tcp_recv_buf(read stream, inout rbuf, 8192) {
+                ok(n) => {
+                    if n <= 0 {
+                        running = false
+                    }
+                }
+                err(code) => {
+                    if code != 12 {
+                        running = false
+                    }
+                }
+            }
+        }
+    }
+    buf_free(take rbuf)
+    tcp_close_stream(take stream)
+    return ok(0)
+}
+
+fn print_usage() -> Unit with Stdio {
+    _ = stdio_write("rainkv - deterministic Raft consensus KV and coordination engine")
+    _ = stdio_write("usage:")
+    _ = stdio_write("  rainkv server --id N --data DIR --peer ID=HOST:PORT[=HTTP_HOST:HTTP_PORT] ... --http HOST:PORT")
+    _ = stdio_write("  rainkv put <key> <value> [--lease ID] [--endpoints CSV]")
+    _ = stdio_write("  rainkv get <key> [--endpoints CSV]")
+    _ = stdio_write("  rainkv del <key> [--endpoints CSV]")
+    _ = stdio_write("  rainkv list [prefix] [--limit N] [--endpoints CSV]")
+    _ = stdio_write("  rainkv cas <key> <expected> <new_value> [--expected-rev N] [--lease ID] [--endpoints CSV]")
+    _ = stdio_write("  rainkv lease grant <ttl_ms> | keepalive <id> [--ttl-ms N] | revoke <id> [--endpoints CSV]")
+    _ = stdio_write("  rainkv watch [prefix] [--from-rev N] [--count N] [--endpoints CSV]")
+    _ = stdio_write("  rainkv status [--endpoints CSV]")
+}
+
+fn dispatch_cli(
+    args: read List(Bytes)
+) -> Result(Int, Int) with Net, Files, Clock, Env, Stdio, Entropy, Signal {
+    var vo = try build_value_opts()
+    errdefer list_free(take vo)
+    if cli_has_flag(read args, read vo, "--version") or cli_has_flag(read args, read vo, "-v") {
+        _ = stdio_write(read RAINKV_VERSION)
+        list_free(take vo)
+        return ok(0)
+    }
+    if cli_has_flag(read args, read vo, "--help") or cli_has_flag(read args, read vo, "-h") or cli_pos_count(read args, read vo) == 0 {
+        print_usage()
+        list_free(take vo)
+        return ok(0)
+    }
+    let cmd = try cli_pos_at(read args, read vo, 0)
+    if bytes_eq(read cmd, "server") {
+        let rc = try cmd_server(read args, read vo)
+        list_free(take vo)
+        return ok(rc)
+    }
+    var ep_csv = "127.0.0.1:8001"
+    match cli_get_opt(read args, read vo, "--endpoints") {
+        ok(v) => {
+            ep_csv = v
+        }
+        err(_) => {
+        }
+    }
+    var endpoints = try split_endpoints(read ep_csv)
+    errdefer list_free(take endpoints)
+    if bytes_eq(read cmd, "watch") {
+        var pfx = ""
+        if cli_pos_count(read args, read vo) >= 2 {
+            pfx = try cli_pos_at(read args, read vo, 1)
+        }
+        var from_rev = 1
+        match cli_get_opt(read args, read vo, "--from-rev") {
+            ok(s) => {
+                from_rev = try parse_int_bytes(read s)
+            }
+            err(_) => {
+            }
+        }
+        var max_cnt = 0
+        match cli_get_opt(read args, read vo, "--count") {
+            ok(s) => {
+                max_cnt = try parse_int_bytes(read s)
+            }
+            err(_) => {
+            }
+        }
+        let rc = try cmd_watch(read endpoints, read pfx, from_rev, max_cnt)
+        list_free(take endpoints)
+        list_free(take vo)
+        return ok(rc)
+    }
+    var resp_buf = try buf_new(1024)
+    errdefer buf_free(take resp_buf)
+    var status = 0
+    if bytes_eq(read cmd, "status") {
+        status = try request_cluster(read endpoints, "GET", "/v1/status", "", inout resp_buf)
+    } else if bytes_eq(read cmd, "put") {
+        let k = try cli_pos_at(read args, read vo, 1)
+        let v = try cli_pos_at(read args, read vo, 2)
+        var lid = 0
+        match cli_get_opt(read args, read vo, "--lease") {
+            ok(ls) => {
+                lid = try parse_int_bytes(read ls)
+            }
+            err(_) => {
+            }
+        }
+        let tgt = try encode_kv_target(read k)
+        let body = try encode_put_json(read v, lid)
+        status = try request_cluster(read endpoints, "PUT", read tgt, read body, inout resp_buf)
+    } else if bytes_eq(read cmd, "get") {
+        let k = try cli_pos_at(read args, read vo, 1)
+        let tgt = try encode_kv_target(read k)
+        status = try request_cluster(read endpoints, "GET", read tgt, "", inout resp_buf)
+    } else if bytes_eq(read cmd, "del") {
+        let k = try cli_pos_at(read args, read vo, 1)
+        let tgt = try encode_kv_target(read k)
+        status = try request_cluster(read endpoints, "DELETE", read tgt, "", inout resp_buf)
+    } else if bytes_eq(read cmd, "list") {
+        var pfx = ""
+        if cli_pos_count(read args, read vo) >= 2 {
+            pfx = try cli_pos_at(read args, read vo, 1)
+        }
+        var lim = 0
+        match cli_get_opt(read args, read vo, "--limit") {
+            ok(ls) => {
+                lim = try parse_int_bytes(read ls)
+            }
+            err(_) => {
+            }
+        }
+        let tgt = try encode_query_target("/v1/keys", read pfx, "limit", lim)
+        status = try request_cluster(read endpoints, "GET", read tgt, "", inout resp_buf)
+    } else if bytes_eq(read cmd, "cas") {
+        let k = try cli_pos_at(read args, read vo, 1)
+        let exp = try cli_pos_at(read args, read vo, 2)
+        let nval = try cli_pos_at(read args, read vo, 3)
+        var exp_rev = -1
+        match cli_get_opt(read args, read vo, "--expected-rev") {
+            ok(rs) => {
+                exp_rev = try parse_int_bytes(read rs)
+            }
+            err(_) => {
+            }
+        }
+        var lid = 0
+        match cli_get_opt(read args, read vo, "--lease") {
+            ok(ls) => {
+                lid = try parse_int_bytes(read ls)
+            }
+            err(_) => {
+            }
+        }
+        let body = try encode_cas_json(read k, exp_rev, read exp, read nval, lid)
+        status = try request_cluster(read endpoints, "POST", "/v1/cas", read body, inout resp_buf)
+    } else if bytes_eq(read cmd, "lease") {
+        let sub = try cli_pos_at(read args, read vo, 1)
+        if bytes_eq(read sub, "grant") {
+            let ttls = try cli_pos_at(read args, read vo, 2)
+            let ttl = try parse_int_bytes(read ttls)
+            let body = try encode_ttl_json(ttl)
+            status = try request_cluster(read endpoints, "POST", "/v1/leases", read body, inout resp_buf)
+        } else if bytes_eq(read sub, "keepalive") {
+            let ids = try cli_pos_at(read args, read vo, 2)
+            var ttl = 10000
+            match cli_get_opt(read args, read vo, "--ttl-ms") {
+                ok(ts) => {
+                    ttl = try parse_int_bytes(read ts)
+                }
+                err(_) => {
+                }
+            }
+            var tb = try buf_new(48)
+            errdefer buf_free(take tb)
+            _ = try buf_append_bytes(inout tb, "/v1/leases/")
+            _ = try buf_append_bytes(inout tb, read ids)
+            _ = try buf_append_bytes(inout tb, "/keepalive")
+            let tgt = try WireProto.buf_finish_bytes(read tb) else 2
+            buf_free(take tb)
+            let body = try encode_ttl_json(ttl)
+            status = try request_cluster(read endpoints, "POST", read tgt, read body, inout resp_buf)
+        } else if bytes_eq(read sub, "revoke") {
+            let ids = try cli_pos_at(read args, read vo, 2)
+            var tb = try buf_new(48)
+            errdefer buf_free(take tb)
+            _ = try buf_append_bytes(inout tb, "/v1/leases/")
+            _ = try buf_append_bytes(inout tb, read ids)
+            let tgt = try WireProto.buf_finish_bytes(read tb) else 2
+            buf_free(take tb)
+            status = try request_cluster(read endpoints, "DELETE", read tgt, "", inout resp_buf)
+        } else {
+            _ = stdio_write_err("error: unknown lease subcommand")
+            buf_free(take resp_buf)
+            list_free(take endpoints)
+            list_free(take vo)
+            return ok(1)
+        }
+    } else {
+        _ = stdio_write_err("error: unknown command")
+        print_usage()
+        buf_free(take resp_buf)
+        list_free(take endpoints)
+        list_free(take vo)
+        return ok(1)
+    }
+    let out_str = try WireProto.buf_finish_bytes(read resp_buf) else 2
+    buf_free(take resp_buf)
+    list_free(take endpoints)
+    list_free(take vo)
+    _ = stdio_write(read out_str)
+    if status >= 200 and status < 300 {
+        return ok(0)
+    }
+    return ok(1)
+}
+
+pub fn run_cli(
+    args: read List(Bytes)
+) -> Int with Net, Files, Clock, Env, Stdio, Entropy, Signal {
+    match dispatch_cli(read args) {
+        ok(code) => {
+            return code
+        }
+        err(_) => {
+            _ = stdio_write_err("error: request failed")
+            return 1
+        }
+    }
+}
+
+test "cli splits endpoints, collects repeated peer flags, and parses redirect leader" {
+    with var eps = try split_endpoints("127.0.0.1:8001, 127.0.0.1:8002,127.0.0.1:8003") {
+        expect_eq(list_len(read eps), 3)
+        let e1 = try list_get(read eps, 1)
+        expect(bytes_eq(read e1, "127.0.0.1:8002"))
+    } close list_free(take eps)
+    var fake_args = try list_new(Bytes, 8)
+    errdefer list_free(take fake_args)
+    _ = try list_push(inout fake_args, "rainkv")
+    _ = try list_push(inout fake_args, "server")
+    _ = try list_push(inout fake_args, "--peer")
+    _ = try list_push(inout fake_args, "1=127.0.0.1:7001")
+    _ = try list_push(inout fake_args, "--peer=2=127.0.0.1:7002")
+    with var ps = try collect_all_options(read fake_args, "--peer") {
+        expect_eq(list_len(read ps), 2)
+        let p0 = try list_get(read ps, 0)
+        let p1 = try list_get(read ps, 1)
+        expect(bytes_eq(read p0, "1=127.0.0.1:7001"))
+        expect(bytes_eq(read p1, "2=127.0.0.1:7002"))
+    } close list_free(take ps)
+    list_free(take fake_args)
+    let ldr = try extract_json_leader("{\"error\":\"not_leader\",\"leader_id\":2,\"leader\":\"127.0.0.1:8002\"}")
+    expect(bytes_eq(read ldr, "127.0.0.1:8002"))
+}

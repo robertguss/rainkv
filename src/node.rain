@@ -64,6 +64,20 @@ struct PendingClientRead {
     limit: Int
 }
 
+pub fn node_config_new(
+    id: Int,
+    data_dir: Bytes,
+    raft_host: Bytes,
+    raft_port: Int,
+    http_host: Bytes,
+    http_port: Int,
+    tick_ms: Int,
+    snap_threshold: Int,
+    peers: take List(PeerEndpoint)
+) -> NodeConfig {
+    return NodeConfig { id: id, data_dir: data_dir, raft_host: raft_host, raft_port: raft_port, http_host: http_host, http_port: http_port, tick_ms: tick_ms, snap_threshold: snap_threshold, peers: peers }
+}
+
 pub fn node_config_free(cfg: take NodeConfig) -> Unit {
     let NodeConfig { id: _, data_dir: _, raft_host: _, raft_port: _, http_host: _, http_port: _, tick_ms: _, snap_threshold: _, peers: peers } = cfg
     list_free(take peers)

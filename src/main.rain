@@ -1,39 +1,36 @@
 module Main
 
-import std.Cli
-
-fn print_usage() -> Unit with Stdio {
-    _ = stdio_write("rainkv 0.1.0-dev — Raft consensus KV & coordination engine (built in Rain 0.10.0)")
-}
-
-fn run_cli() -> Result(Int, Int) with Env, Stdio {
-    let argv = try Cli.collect_args() else 2
-    errdefer list_free(take argv)
-    if Cli.positional_count(read argv) == 0 {
-        print_usage()
-        list_free(take argv)
-        return ok(0)
-    }
-    print_usage()
-    list_free(take argv)
-    return ok(0)
-}
+import Cli
 
 fn main() -> Int {
-    handle Env with OsEnv {
-        handle Stdio with OsStdio {
-            match run_cli() {
-                ok(code) => {
-                    return code
-                }
-                err(code) => {
-                    return code
+    var rc = 0
+    handle Net with Evented {
+        handle Files with OsFiles {
+            handle Clock with OsClock {
+                handle Env with OsEnv {
+                    handle Stdio with OsStdio {
+                        handle Entropy with OsEntropy {
+                            handle Signal with OsSignal {
+                                match Cli.collect_os_args() {
+                                    ok(args_init) => {
+                                        var args = args_init
+                                        rc = Cli.run_cli(read args)
+                                        list_free(take args)
+                                    }
+                                    err(_) => {
+                                        rc = 1
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
+    return rc
 }
 
-test "rainkv starter smoke" {
-    expect_eq(1 + 1, 2)
+test "main version constant matches pre-1.0 policy" {
+    expect(bytes_eq(read RAINKV_VERSION, "rainkv 0.1.0-dev"))
 }
