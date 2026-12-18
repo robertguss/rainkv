@@ -1,0 +1,1098 @@
+module HttpApi
+
+import std.Http
+import std.Json
+import std.Url
+import std.Str
+import std.Fmt
+import WireProto
+import KvStore
+
+pub enum ClientOp {
+    Put(Bytes, Bytes, Int),
+    Get(Bytes),
+    Del(Bytes),
+    ListPrefix(Bytes, Int),
+    Cas(CasCmd),
+    LeaseGrant(Int),
+    LeaseKeepAlive(Int, Int),
+    LeaseRevoke(Int),
+    Status
+}
+
+pub struct ClientReq {
+    req_id: Int,
+    op: ClientOp
+}
+
+pub struct ClientResp {
+    status: Int,
+    leader_id: Int,
+    leader_http: Bytes,
+    json_body: Bytes
+}
+
+pub linear struct DrainedBatch {
+    ticks: Int,
+    shutdown: Bool,
+    rpcs: List(Bytes),
+    reqs: List(ClientReq)
+}
+
+pub linear struct NodeMailbox {
+    rpc_in: List(Bytes),
+    req_in: List(ClientReq),
+    responses: Map(Int, ClientResp),
+    next_req_id: Int,
+    pending_ticks: Int,
+    shutdown: Bool
+}
+
+pub linear struct WatchHub {
+    events: List(WatchEvent),
+    latest_rev: Int,
+    shutdown: Bool
+}
+
+fn clone_client_op(op: read ClientOp) -> Result(ClientOp, Int) {
+    match read op {
+        ClientOp.Put(k, v, lid) => {
+            return ok(ClientOp.Put(try bytes_clone(read k), try bytes_clone(read v), lid))
+        }
+        ClientOp.Get(k) => {
+            return ok(ClientOp.Get(try bytes_clone(read k)))
+        }
+        ClientOp.Del(k) => {
+            return ok(ClientOp.Del(try bytes_clone(read k)))
+        }
+        ClientOp.ListPrefix(p, lim) => {
+            return ok(ClientOp.ListPrefix(try bytes_clone(read p), lim))
+        }
+        ClientOp.Cas(c) => {
+            return ok(
+                ClientOp.Cas(
+                    CasCmd { key: try bytes_clone(read c.key), exp_rev: c.exp_rev, exp_val: try bytes_clone(read c.exp_val), new_val: try bytes_clone(read c.new_val), lease_id: c.lease_id }
+                )
+            )
+        }
+        ClientOp.LeaseGrant(ttl) => {
+            return ok(ClientOp.LeaseGrant(ttl))
+        }
+        ClientOp.LeaseKeepAlive(lid, ttl) => {
+            return ok(ClientOp.LeaseKeepAlive(lid, ttl))
+        }
+        ClientOp.LeaseRevoke(lid) => {
+            return ok(ClientOp.LeaseRevoke(lid))
+        }
+        ClientOp.Status => {
+            return ok(ClientOp.Status)
+        }
+    }
+}
+
+fn clone_client_resp(r: read ClientResp) -> Result(ClientResp, Int) {
+    return ok(
+        ClientResp { status: r.status, leader_id: r.leader_id, leader_http: try bytes_clone(read r.leader_http), json_body: try bytes_clone(read r.json_body) }
+    )
+}
+
+fn clone_watch_event(ev: read WatchEvent) -> Result(WatchEvent, Int) {
+    return ok(
+        WatchEvent { rev: ev.rev, kind: ev.kind, key: try bytes_clone(read ev.key), val: try bytes_clone(read ev.val) }
+    )
+}
+
+pub fn drained_batch_free(b: take DrainedBatch) -> Unit {
+    let DrainedBatch { ticks: _, shutdown: _, rpcs: rpcs, reqs: reqs } = b
+    list_free(take rpcs)
+    list_free(take reqs)
+}
+
+pub fn drained_ticks(b: read DrainedBatch) -> Int {
+    return b.ticks
+}
+
+pub fn drained_shutdown(b: read DrainedBatch) -> Bool {
+    return b.shutdown
+}
+
+pub fn drained_rpc_count(b: read DrainedBatch) -> Int {
+    return list_len(read b.rpcs)
+}
+
+pub fn drained_rpc_at(b: read DrainedBatch, pos: Int) -> Result(Bytes, Int) {
+    return list_get(read b.rpcs, pos)
+}
+
+pub fn drained_req_count(b: read DrainedBatch) -> Int {
+    return list_len(read b.reqs)
+}
+
+pub fn drained_req_at(b: read DrainedBatch, pos: Int) -> Result(ClientReq, Int) {
+    return list_get(read b.reqs, pos)
+}
+
+pub fn mailbox_new() -> Result(NodeMailbox, Int) {
+    var rpc_in = try list_new(Bytes, 64)
+    errdefer list_free(take rpc_in)
+    var req_in = try list_new(ClientReq, 64)
+    errdefer list_free(take req_in)
+    var responses = try map_new(Int, ClientResp, 64)
+    errdefer map_free(take responses)
+    return ok(
+        NodeMailbox { rpc_in: rpc_in, req_in: req_in, responses: responses, next_req_id: 1, pending_ticks: 0, shutdown: false }
+    )
+}
+
+pub fn mailbox_free(mb: take NodeMailbox) -> Unit {
+    let NodeMailbox { rpc_in: rpcs, req_in: reqs, responses: resps, next_req_id: _, pending_ticks: _, shutdown: _ } = mb
+    list_free(take rpcs)
+    list_free(take reqs)
+    map_free(take resps)
+}
+
+pub fn mailbox_push_rpc(mb: Cown(NodeMailbox), raw: read Bytes) -> Unit {
+    when (inout mb) {
+        if not mb.shutdown and list_len(read mb.rpc_in) < 1024 {
+            match bytes_clone(read raw) {
+                ok(c) => {
+                    _ = list_push(inout mb.rpc_in, c)
+                }
+                err(_) => {
+                }
+            }
+        }
+    }
+}
+
+pub fn mailbox_add_tick(mb: Cown(NodeMailbox)) -> Bool {
+    let alive = when (inout mb) {
+        if mb.shutdown {
+            yield false
+        }
+        mb.pending_ticks = mb.pending_ticks +% 1
+        yield true
+    }
+    return alive
+}
+
+pub fn mailbox_shutdown(mb: Cown(NodeMailbox)) -> Unit {
+    when (inout mb) {
+        mb.shutdown = true
+    }
+}
+
+pub fn mailbox_is_shutdown(mb: Cown(NodeMailbox)) -> Bool {
+    let sd = when (read mb) {
+        yield mb.shutdown
+    }
+    return sd
+}
+
+pub fn mailbox_wait_drain(mb: Cown(NodeMailbox)) -> Result(DrainedBatch, Int) {
+    let res = when (inout mb) {
+        if list_len(read mb.rpc_in) == 0 and list_len(read mb.req_in) == 0 and mb.pending_ticks == 0 and not mb.shutdown {
+            retry
+        }
+        let ticks = mb.pending_ticks
+        let sd = mb.shutdown
+        mb.pending_ticks = 0
+        let rcnt = list_len(read mb.rpc_in)
+        let qcnt = list_len(read mb.req_in)
+        match list_new(Bytes, rcnt +% 4) {
+            ok(rpcs_init) => {
+                var rpcs = rpcs_init
+                var i = 0
+                while i < rcnt {
+                    match list_get(read mb.rpc_in, i) {
+                        ok(b) => {
+                            _ = list_push(inout rpcs, b)
+                        }
+                        err(_) => {
+                        }
+                    }
+                    i = i + 1
+                }
+                list_clear(inout mb.rpc_in)
+                match list_new(ClientReq, qcnt +% 4) {
+                    ok(reqs_init) => {
+                        var reqs = reqs_init
+                        var j = 0
+                        while j < qcnt {
+                            match list_get(read mb.req_in, j) {
+                                ok(q) => {
+                                    _ = list_push(inout reqs, q)
+                                }
+                                err(_) => {
+                                }
+                            }
+                            j = j + 1
+                        }
+                        list_clear(inout mb.req_in)
+                        yield ok(DrainedBatch { ticks: ticks, shutdown: sd, rpcs: rpcs, reqs: reqs })
+                    }
+                    err(e) => {
+                        list_free(take rpcs)
+                        yield err(e)
+                    }
+                }
+            }
+            err(e) => {
+                yield err(e)
+            }
+        }
+    }
+    return res
+}
+
+pub fn mailbox_respond(mb: Cown(NodeMailbox), req_id: Int, resp: read ClientResp) -> Unit {
+    when (inout mb) {
+        match clone_client_resp(read resp) {
+            ok(rc) => {
+                _ = map_put(inout mb.responses, req_id, rc)
+            }
+            err(_) => {
+            }
+        }
+    }
+}
+
+pub fn submit_client_op(mb: Cown(NodeMailbox), op: read ClientOp) -> Result(ClientResp, Int) {
+    let rid = when (inout mb) {
+        if mb.shutdown {
+            yield -1
+        }
+        let id = mb.next_req_id
+        mb.next_req_id = mb.next_req_id +% 1
+        match clone_client_op(read op) {
+            ok(opc) => {
+                _ = list_push(inout mb.req_in, ClientReq { req_id: id, op: opc })
+                yield id
+            }
+            err(_) => {
+                yield -2
+            }
+        }
+    }
+    if rid == -1 {
+        return ok(ClientResp { status: 503, leader_id: 0, leader_http: "", json_body: "{\"error\":\"shutting_down\"}" })
+    }
+    if rid < 0 {
+        return err(2)
+    }
+    let out = when (inout mb) {
+        if not map_has(read mb.responses, rid) and not mb.shutdown {
+            retry
+        }
+        if map_has(read mb.responses, rid) {
+            match map_remove(inout mb.responses, rid) {
+                ok(r) => {
+                    yield ok(r)
+                }
+                err(e) => {
+                    yield err(e)
+                }
+            }
+        }
+        yield ok(ClientResp { status: 503, leader_id: 0, leader_http: "", json_body: "{\"error\":\"shutting_down\"}" })
+    }
+    return out
+}
+
+pub fn watch_hub_new() -> Result(WatchHub, Int) {
+    var evs = try list_new(WatchEvent, 64)
+    errdefer list_free(take evs)
+    return ok(WatchHub { events: evs, latest_rev: 0, shutdown: false })
+}
+
+pub fn watch_hub_free(wh: take WatchHub) -> Unit {
+    let WatchHub { events: evs, latest_rev: _, shutdown: _ } = wh
+    list_free(take evs)
+}
+
+pub fn watch_hub_push(wh: Cown(WatchHub), ev: read WatchEvent) -> Unit {
+    when (inout wh) {
+        if list_len(read wh.events) >= WATCH_RING_CAP {
+            match list_new(WatchEvent, WATCH_RING_CAP) {
+                ok(nxt_init) => {
+                    var nxt = nxt_init
+                    var i = WATCH_RING_CAP >> 1
+                    while i < list_len(read wh.events) {
+                        match list_get(read wh.events, i) {
+                            ok(item) => {
+                                _ = list_push(inout nxt, item)
+                            }
+                            err(_) => {
+                            }
+                        }
+                        i = i + 1
+                    }
+                    list_clear(inout wh.events)
+                    var j = 0
+                    while j < list_len(read nxt) {
+                        match list_get(read nxt, j) {
+                            ok(item) => {
+                                _ = list_push(inout wh.events, item)
+                            }
+                            err(_) => {
+                            }
+                        }
+                        j = j + 1
+                    }
+                    list_free(take nxt)
+                }
+                err(_) => {
+                }
+            }
+        }
+        match clone_watch_event(read ev) {
+            ok(ec) => {
+                if ec.rev > wh.latest_rev {
+                    wh.latest_rev = ec.rev
+                }
+                _ = list_push(inout wh.events, ec)
+            }
+            err(_) => {
+            }
+        }
+    }
+}
+
+pub fn watch_hub_shutdown(wh: Cown(WatchHub)) -> Unit {
+    when (inout wh) {
+        wh.shutdown = true
+    }
+}
+
+fn watch_hub_wait_since(wh: Cown(WatchHub), from_rev: Int) -> Result(List(WatchEvent), Int) {
+    let res = when (read wh) {
+        if wh.latest_rev < from_rev and not wh.shutdown {
+            retry
+        }
+        match list_new(WatchEvent, 16) {
+            ok(out_init) => {
+                var out = out_init
+                var i = 0
+                while i < list_len(read wh.events) {
+                    match list_get(read wh.events, i) {
+                        ok(ev) => {
+                            if ev.rev >= from_rev {
+                                _ = list_push(inout out, ev)
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                    i = i + 1
+                }
+                yield ok(out)
+            }
+            err(e) => {
+                yield err(e)
+            }
+        }
+    }
+    return res
+}
+
+fn watch_hub_is_shutdown(wh: Cown(WatchHub)) -> Bool {
+    let sd = when (read wh) {
+        yield wh.shutdown
+    }
+    return sd
+}
+
+fn has_prefix_bytes(s: read Bytes, pfx: read Bytes) -> Bool {
+    let plen = bytes_len(read pfx)
+    if plen == 0 {
+        return true
+    }
+    if bytes_len(read s) < plen {
+        return false
+    }
+    match bytes_slice(read s, 0, plen) {
+        ok(sl) => {
+            return slice_eq_bytes(sl, read pfx)
+        }
+        err(_) => {
+            return false
+        }
+    }
+}
+
+fn percent_decode_slice[r](sl: Slice(r)) -> Result(Bytes, Int) {
+    var b = try buf_new(slice_len(sl) +% 16)
+    errdefer buf_free(take b)
+    _ = try Url.percent_decode(sl, inout b) else 1
+    let out = try WireProto.buf_finish_bytes(read b) else 2
+    buf_free(take b)
+    return ok(out)
+}
+
+fn json_get_str_opt(doc: read JsonDoc, root: Int, key: read Bytes) -> Result(Bytes, Int) {
+    match Json.obj_get(read doc, root, read key) {
+        ok(idx) => {
+            let v = try Json.get_node(read doc, idx) else 1
+            match v {
+                JsonVal.JStr(s) => {
+                    return ok(s)
+                }
+                _ => {
+                    return err(1)
+                }
+            }
+        }
+        err(_) => {
+            return err(1)
+        }
+    }
+}
+
+fn json_get_int_opt(doc: read JsonDoc, root: Int, key: read Bytes) -> Result(Int, Int) {
+    match Json.obj_get(read doc, root, read key) {
+        ok(idx) => {
+            let v = try Json.get_node(read doc, idx) else 1
+            let n = try Json.as_int(v) else 1
+            return ok(n)
+        }
+        err(_) => {
+            return err(1)
+        }
+    }
+}
+
+pub fn format_sse_event(ev: read WatchEvent, out: inout ByteBuf) -> Result(Unit, Int) {
+    var ename = "PUT"
+    if ev.kind == WATCH_DEL {
+        ename = "DELETE"
+    } else if ev.kind == WATCH_EXPIRE {
+        ename = "EXPIRE"
+    }
+    var doc = try Json.new_doc() else 2
+    errdefer Json.free_doc(take doc)
+    let r_i = try Json.add_int(inout doc, ev.rev) else 2
+    let t_i = try Json.add_str(inout doc, read ename) else 2
+    let k_i = try Json.add_str(inout doc, read ev.key) else 2
+    let v_i = try Json.add_str(inout doc, read ev.val) else 2
+    var ents = try list_new(JsonEntry, 4)
+    errdefer list_free(take ents)
+    _ = try list_push(inout ents, JsonEntry { key: "revision", val_idx: r_i })
+    _ = try list_push(inout ents, JsonEntry { key: "type", val_idx: t_i })
+    _ = try list_push(inout ents, JsonEntry { key: "key", val_idx: k_i })
+    _ = try list_push(inout ents, JsonEntry { key: "value", val_idx: v_i })
+    let root = try Json.add_obj(inout doc, read ents) else 2
+    list_free(take ents)
+    _ = try Json.set_root(inout doc, root) else 2
+    _ = try buf_append_bytes(inout out, "id: ")
+    _ = try buf_append_int(inout out, ev.rev)
+    _ = try buf_append_bytes(inout out, "\nevent: ")
+    _ = try buf_append_bytes(inout out, read ename)
+    _ = try buf_append_bytes(inout out, "\ndata: ")
+    _ = try Json.encode(read doc, inout out) else 2
+    _ = try buf_append_bytes(inout out, "\n\n")
+    Json.free_doc(take doc)
+    return ok(())
+}
+
+fn parse_put_req[r](key: read Bytes, body_sl: Slice(r)) -> Result(ClientOp, Int) {
+    var doc = try Json.parse(body_sl) else 1
+    errdefer Json.free_doc(take doc)
+    let root = Json.root_idx(read doc)
+    let val = try json_get_str_opt(read doc, root, "value")
+    var lid = 0
+    match json_get_int_opt(read doc, root, "lease_id") {
+        ok(v) => {
+            lid = v
+        }
+        err(_) => {
+        }
+    }
+    Json.free_doc(take doc)
+    return ok(ClientOp.Put(try bytes_clone(read key), val, lid))
+}
+
+fn parse_cas_req[r](body_sl: Slice(r)) -> Result(ClientOp, Int) {
+    var doc = try Json.parse(body_sl) else 1
+    errdefer Json.free_doc(take doc)
+    let root = Json.root_idx(read doc)
+    let key = try json_get_str_opt(read doc, root, "key")
+    let val = try json_get_str_opt(read doc, root, "value")
+    var exp_rev = -1
+    match json_get_int_opt(read doc, root, "expected_rev") {
+        ok(rv) => {
+            exp_rev = rv
+        }
+        err(_) => {
+        }
+    }
+    var exp_val = ""
+    match json_get_str_opt(read doc, root, "expected_value") {
+        ok(ev) => {
+            exp_val = ev
+        }
+        err(_) => {
+        }
+    }
+    var lid = 0
+    match json_get_int_opt(read doc, root, "lease_id") {
+        ok(lv) => {
+            lid = lv
+        }
+        err(_) => {
+        }
+    }
+    Json.free_doc(take doc)
+    return ok(ClientOp.Cas(CasCmd { key: key, exp_rev: exp_rev, exp_val: exp_val, new_val: val, lease_id: lid }))
+}
+
+fn parse_lease_grant_req[r](body_sl: Slice(r)) -> Result(ClientOp, Int) {
+    var doc = try Json.parse(body_sl) else 1
+    errdefer Json.free_doc(take doc)
+    let root = Json.root_idx(read doc)
+    let ttl = try json_get_int_opt(read doc, root, "ttl_ms")
+    Json.free_doc(take doc)
+    if ttl <= 0 {
+        return err(1)
+    }
+    return ok(ClientOp.LeaseGrant(ttl))
+}
+
+fn parse_lease_keepalive_req[r](lease_id: Int, body_sl: Slice(r)) -> Result(ClientOp, Int) {
+    var ttl = 10000
+    if slice_len(body_sl) > 0 {
+        match Json.parse(body_sl) {
+            ok(doc_init) => {
+                var doc = doc_init
+                let root = Json.root_idx(read doc)
+                match json_get_int_opt(read doc, root, "ttl_ms") {
+                    ok(v) => {
+                        if v > 0 {
+                            ttl = v
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+                Json.free_doc(take doc)
+            }
+            err(_) => {
+            }
+        }
+    }
+    return ok(ClientOp.LeaseKeepAlive(lease_id, ttl))
+}
+
+fn send_all_buf(stream: read TcpStream, buf: read ByteBuf) -> Result(Unit, Int) with Net {
+    let total = buf_len(read buf)
+    if total == 0 {
+        return ok(())
+    }
+    var sent = 0
+    while sent < total {
+        if sent == 0 {
+            let n = try tcp_send_buf(read stream, read buf)
+            if n <= 0 {
+                return err(1)
+            }
+            sent = sent +% n
+        } else {
+            let rem = total -% sent
+            var tail = try buf_new(rem)
+            errdefer buf_free(take tail)
+            let sl = try buf_slice(read buf, sent, rem)
+            _ = try buf_append_slice(inout tail, sl)
+            let n = try tcp_send_buf(read stream, read tail)
+            buf_free(take tail)
+            if n <= 0 {
+                return err(1)
+            }
+            sent = sent +% n
+        }
+    }
+    return ok(())
+}
+
+fn send_json_response(
+    stream: read TcpStream,
+    status: Int,
+    body: read Bytes,
+    keep_alive: Bool
+) -> Result(Unit, Int) with Net {
+    var out = try buf_new(128 +% bytes_len(read body))
+    errdefer buf_free(take out)
+    _ = try Http.write_response(inout out, status, "application/json", read body, keep_alive) else 2
+    let res = send_all_buf(read stream, read out)
+    buf_free(take out)
+    return res
+}
+
+fn send_redirect_response(
+    stream: read TcpStream,
+    leader_http: read Bytes,
+    target: read Bytes,
+    body: read Bytes,
+    keep_alive: Bool
+) -> Result(Unit, Int) with Net {
+    var loc_b = try buf_new(16 +% bytes_len(read leader_http) +% bytes_len(read target))
+    errdefer buf_free(take loc_b)
+    _ = try buf_append_bytes(inout loc_b, "http://")
+    _ = try buf_append_bytes(inout loc_b, read leader_http)
+    _ = try buf_append_bytes(inout loc_b, read target)
+    let loc = try WireProto.buf_finish_bytes(read loc_b) else 2
+    buf_free(take loc_b)
+    var hdrs = try list_new(HttpHeader, 2)
+    errdefer list_free(take hdrs)
+    _ = try list_push(inout hdrs, HttpHeader { name: "Location", val: loc })
+    _ = try list_push(inout hdrs, HttpHeader { name: "X-RainKV-Leader", val: try bytes_clone(read leader_http) })
+    var out = try buf_new(256 +% bytes_len(read body))
+    errdefer buf_free(take out)
+    _ = try Http.write_response_headers(inout out, 307, "application/json", read hdrs, read body, keep_alive) else 2
+    list_free(take hdrs)
+    let res = send_all_buf(read stream, read out)
+    buf_free(take out)
+    return res
+}
+
+fn handle_sse_watch(
+    stream: read TcpStream,
+    wh: Cown(WatchHub),
+    prefix: read Bytes,
+    from_rev: Int
+) -> Unit with Net {
+    match buf_new(128) {
+        ok(hdr_init) => {
+            var hdr = hdr_init
+            _ = buf_append_bytes(
+                inout hdr,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+            )
+            let sent_ok = send_all_buf(read stream, read hdr)
+            buf_free(take hdr)
+            match sent_ok {
+                ok(_) => {
+                }
+                err(_) => {
+                    return ()
+                }
+            }
+        }
+        err(_) => {
+            return ()
+        }
+    }
+    var cursor = from_rev
+    if cursor < 1 {
+        cursor = 1
+    }
+    var running = true
+    while running {
+        match watch_hub_wait_since(wh, cursor) {
+            ok(evs_init) => {
+                var evs = evs_init
+                var i = 0
+                while i < list_len(read evs) and running {
+                    match list_get(read evs, i) {
+                        ok(ev) => {
+                            if ev.rev >= cursor {
+                                cursor = ev.rev +% 1
+                                if has_prefix_bytes(read ev.key, read prefix) {
+                                    match buf_new(128) {
+                                        ok(eb_init) => {
+                                            var eb = eb_init
+                                            match format_sse_event(read ev, inout eb) {
+                                                ok(_) => {
+                                                    match send_all_buf(read stream, read eb) {
+                                                        ok(_) => {
+                                                        }
+                                                        err(_) => {
+                                                            running = false
+                                                        }
+                                                    }
+                                                }
+                                                err(_) => {
+                                                    running = false
+                                                }
+                                            }
+                                            buf_free(take eb)
+                                        }
+                                        err(_) => {
+                                            running = false
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                    i = i + 1
+                }
+                list_free(take evs)
+                if watch_hub_is_shutdown(wh) {
+                    running = false
+                }
+            }
+            err(_) => {
+                running = false
+            }
+        }
+    }
+}
+
+fn dispatch_unary_op(
+    stream: read TcpStream,
+    mb: Cown(NodeMailbox),
+    op: read ClientOp,
+    target: read Bytes,
+    keep_alive: Bool
+) -> Result(Unit, Int) with Net {
+    let resp = try submit_client_op(mb, read op)
+    if resp.status == 307 and bytes_len(read resp.leader_http) > 0 {
+        return send_redirect_response(read stream, read resp.leader_http, read target, read resp.json_body, keep_alive)
+    }
+    return send_json_response(read stream, resp.status, read resp.json_body, keep_alive)
+}
+
+fn route_request[r1, r2](
+    stream: read TcpStream,
+    mb: Cown(NodeMailbox),
+    wh: Cown(WatchHub),
+    method: Slice(r1),
+    target: Slice(r1),
+    body_sl: Slice(r2),
+    keep_alive: Bool
+) -> Result(Bool, Int) with Net {
+    let target_b = try bytes_from_slice(target)
+    match Url.parse(target) {
+        err(_) => {
+            _ = try send_json_response(read stream, 400, "{\"error\":\"invalid_url\"}", keep_alive)
+            return ok(keep_alive)
+        }
+        ok(u) => {
+            let path = u.path
+            if slice_eq(method, str_slice("GET")) and slice_eq(path, str_slice("/v1/status")) {
+                _ = try dispatch_unary_op(read stream, mb, read ClientOp.Status, read target_b, keep_alive)
+                return ok(keep_alive)
+            }
+            if slice_eq(method, str_slice("GET")) and slice_eq(path, str_slice("/v1/watch")) {
+                var pfx = ""
+                match Url.query_get(read u, str_slice("prefix")) {
+                    ok(psl) => {
+                        pfx = try percent_decode_slice(psl)
+                    }
+                    err(_) => {
+                    }
+                }
+                var from_rev = 1
+                match Url.query_get(read u, str_slice("from_rev")) {
+                    ok(rsl) => {
+                        match slice_parse_int(rsl) {
+                            ok(rv) => {
+                                from_rev = rv
+                            }
+                            err(_) => {
+                            }
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+                handle_sse_watch(read stream, wh, read pfx, from_rev)
+                return ok(false)
+            }
+            if slice_eq(method, str_slice("GET")) and slice_eq(path, str_slice("/v1/keys")) {
+                var pfx = ""
+                match Url.query_get(read u, str_slice("prefix")) {
+                    ok(psl) => {
+                        pfx = try percent_decode_slice(psl)
+                    }
+                    err(_) => {
+                    }
+                }
+                var lim = 0
+                match Url.query_get(read u, str_slice("limit")) {
+                    ok(lsl) => {
+                        match slice_parse_int(lsl) {
+                            ok(lv) => {
+                                lim = lv
+                            }
+                            err(_) => {
+                            }
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+                _ = try dispatch_unary_op(read stream, mb, read ClientOp.ListPrefix(pfx, lim), read target_b, keep_alive)
+                return ok(keep_alive)
+            }
+            if slice_eq(method, str_slice("POST")) and slice_eq(path, str_slice("/v1/cas")) {
+                match parse_cas_req(body_sl) {
+                    ok(op) => {
+                        _ = try dispatch_unary_op(read stream, mb, read op, read target_b, keep_alive)
+                    }
+                    err(_) => {
+                        _ = try send_json_response(read stream, 400, "{\"error\":\"invalid_cas_body\"}", keep_alive)
+                    }
+                }
+                return ok(keep_alive)
+            }
+            if slice_eq(method, str_slice("POST")) and slice_eq(path, str_slice("/v1/leases")) {
+                match parse_lease_grant_req(body_sl) {
+                    ok(op) => {
+                        _ = try dispatch_unary_op(read stream, mb, read op, read target_b, keep_alive)
+                    }
+                    err(_) => {
+                        _ = try send_json_response(read stream, 400, "{\"error\":\"invalid_lease_body\"}", keep_alive)
+                    }
+                }
+                return ok(keep_alive)
+            }
+            match Str.strip_prefix(path, str_slice("/v1/kv/")) {
+                ok(raw_key) => {
+                    let key = try percent_decode_slice(raw_key)
+                    if bytes_len(read key) == 0 {
+                        _ = try send_json_response(read stream, 400, "{\"error\":\"empty_key\"}", keep_alive)
+                        return ok(keep_alive)
+                    }
+                    if slice_eq(method, str_slice("PUT")) {
+                        match parse_put_req(read key, body_sl) {
+                            ok(op) => {
+                                _ = try dispatch_unary_op(read stream, mb, read op, read target_b, keep_alive)
+                            }
+                            err(_) => {
+                                _ = try send_json_response(read stream, 400, "{\"error\":\"invalid_put_body\"}", keep_alive)
+                            }
+                        }
+                        return ok(keep_alive)
+                    }
+                    if slice_eq(method, str_slice("GET")) {
+                        _ = try dispatch_unary_op(read stream, mb, read ClientOp.Get(key), read target_b, keep_alive)
+                        return ok(keep_alive)
+                    }
+                    if slice_eq(method, str_slice("DELETE")) {
+                        _ = try dispatch_unary_op(read stream, mb, read ClientOp.Del(key), read target_b, keep_alive)
+                        return ok(keep_alive)
+                    }
+                    _ = try send_json_response(read stream, 405, "{\"error\":\"method_not_allowed\"}", keep_alive)
+                    return ok(keep_alive)
+                }
+                err(_) => {
+                }
+            }
+            match Str.strip_prefix(path, str_slice("/v1/leases/")) {
+                ok(rest) => {
+                    if slice_eq(method, str_slice("POST")) {
+                        match Str.strip_suffix(rest, str_slice("/keepalive")) {
+                            ok(id_sl) => {
+                                match slice_parse_int(id_sl) {
+                                    ok(lid) => {
+                                        let op = try parse_lease_keepalive_req(lid, body_sl)
+                                        _ = try dispatch_unary_op(read stream, mb, read op, read target_b, keep_alive)
+                                    }
+                                    err(_) => {
+                                        _ = try send_json_response(read stream, 400, "{\"error\":\"invalid_lease_id\"}", keep_alive)
+                                    }
+                                }
+                                return ok(keep_alive)
+                            }
+                            err(_) => {
+                            }
+                        }
+                    }
+                    if slice_eq(method, str_slice("DELETE")) {
+                        match slice_parse_int(rest) {
+                            ok(lid) => {
+                                _ = try dispatch_unary_op(read stream, mb, read ClientOp.LeaseRevoke(lid), read target_b, keep_alive)
+                            }
+                            err(_) => {
+                                _ = try send_json_response(read stream, 400, "{\"error\":\"invalid_lease_id\"}", keep_alive)
+                            }
+                        }
+                        return ok(keep_alive)
+                    }
+                }
+                err(_) => {
+                }
+            }
+            _ = try send_json_response(read stream, 404, "{\"error\":\"not_found\"}", keep_alive)
+            return ok(keep_alive)
+        }
+    }
+}
+
+pub fn handle_http_conn(
+    stream: take TcpStream,
+    mb: Cown(NodeMailbox),
+    wh: Cown(WatchHub)
+) -> Unit with Net, Clock {
+    _ = tcp_set_timeout(read stream, 5000)
+    match buf_new(4096) {
+        ok(rb_init) => {
+            var rbuf = rb_init
+            var served = 0
+            var keep_open = true
+            while keep_open and served < 1000 and not mailbox_is_shutdown(mb) {
+                var parsed = false
+                var consume_n = 0
+                var next_keep = false
+                if buf_len(read rbuf) > 0 {
+                    match buf_slice(read rbuf, 0, buf_len(read rbuf)) {
+                        ok(sl) => {
+                            match Http.parse_request(sl) {
+                                ok(req) => {
+                                    parsed = true
+                                    consume_n = req.total_len
+                                    var body_buf_opt = buf_new(req.content_length +% 16)
+                                    match body_buf_opt {
+                                        ok(bb_init) => {
+                                            var bbuf = bb_init
+                                            var body_ok = true
+                                            let boff = req.body_offset
+                                            if req.is_chunked {
+                                                let bend = req.total_len
+                                                if boff >= 0 and boff <= bend and bend <= slice_len(sl) {
+                                                    match Http.decode_chunked(sl[boff .. bend], inout bbuf) {
+                                                        ok(_) => {
+                                                        }
+                                                        err(_) => {
+                                                            body_ok = false
+                                                        }
+                                                    }
+                                                }
+                                            } else if req.content_length > 0 {
+                                                let bend = boff +% req.content_length
+                                                if boff >= 0 and boff <= bend and bend <= slice_len(sl) {
+                                                    _ = buf_append_slice(inout bbuf, sl[boff .. bend])
+                                                }
+                                            }
+                                            if body_ok {
+                                                match buf_slice(read bbuf, 0, buf_len(read bbuf)) {
+                                                    ok(bsl) => {
+                                                        match route_request(read stream, mb, wh, req.method, req.target, bsl, req.keep_alive) {
+                                                            ok(ko) => {
+                                                                next_keep = ko
+                                                            }
+                                                            err(_) => {
+                                                                next_keep = false
+                                                            }
+                                                        }
+                                                    }
+                                                    err(_) => {
+                                                        next_keep = false
+                                                    }
+                                                }
+                                            } else {
+                                                _ = send_json_response(read stream, 400, "{\"error\":\"bad_chunk\"}", false)
+                                                next_keep = false
+                                            }
+                                            buf_free(take bbuf)
+                                        }
+                                        err(_) => {
+                                            next_keep = false
+                                        }
+                                    }
+                                }
+                                err(he) => {
+                                    if not Eq.eq(read he, read HttpError.Incomplete) {
+                                        if Eq.eq(read he, read HttpError.PayloadTooLarge) {
+                                            _ = send_json_response(read stream, 413, "{\"error\":\"payload_too_large\"}", false)
+                                        } else {
+                                            _ = send_json_response(read stream, 400, "{\"error\":\"malformed_http\"}", false)
+                                        }
+                                        keep_open = false
+                                    }
+                                }
+                            }
+                        }
+                        err(_) => {
+                            keep_open = false
+                        }
+                    }
+                }
+                if parsed {
+                    served = served +% 1
+                    if consume_n > 0 {
+                        _ = buf_consume_front(inout rbuf, consume_n)
+                    }
+                    keep_open = next_keep
+                } else if keep_open {
+                    if buf_len(read rbuf) >= 16777216 {
+                        keep_open = false
+                    } else {
+                        match tcp_recv_buf(read stream, inout rbuf, 16384) {
+                            ok(n) => {
+                                if n <= 0 {
+                                    keep_open = false
+                                }
+                            }
+                            err(code) => {
+                                if code != 12 {
+                                    keep_open = false
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            buf_free(take rbuf)
+        }
+        err(_) => {
+        }
+    }
+    tcp_close_stream(take stream)
+}
+
+test "http_api parses json ops, formats sse events, and coordinates mailbox and watch hub" {
+    let put_b = "{\"value\":\"hello\",\"lease_id\":42}"
+    let put_sl = try bytes_slice(read put_b, 0, bytes_len(read put_b))
+    let op1 = try parse_put_req("k1", put_sl)
+    match read op1 {
+        ClientOp.Put(k, v, lid) => {
+            expect(bytes_eq(read k, "k1"))
+            expect(bytes_eq(read v, "hello"))
+            expect_eq(lid, 42)
+        }
+        _ => {
+            expect(false)
+        }
+    }
+    let cas_b = "{\"key\":\"k1\",\"expected_value\":\"hello\",\"value\":\"world\"}"
+    let cas_sl = try bytes_slice(read cas_b, 0, bytes_len(read cas_b))
+    let op2 = try parse_cas_req(cas_sl)
+    match read op2 {
+        ClientOp.Cas(c) => {
+            expect(bytes_eq(read c.key, "k1"))
+            expect_eq(c.exp_rev, -1)
+            expect(bytes_eq(read c.exp_val, "hello"))
+            expect(bytes_eq(read c.new_val, "world"))
+        }
+        _ => {
+            expect(false)
+        }
+    }
+    var sse_buf = try buf_new(128)
+    errdefer buf_free(take sse_buf)
+    _ = try format_sse_event(read WatchEvent { rev: 7, kind: WATCH_PUT, key: "/a", val: "1" }, inout sse_buf)
+    let sse_str = try WireProto.buf_finish_bytes(read sse_buf) else 2
+    let sse_sl = try bytes_slice(read sse_str, 0, bytes_len(read sse_str))
+    expect(Str.starts_with(sse_sl, str_slice("id: 7\nevent: PUT\ndata: ")))
+    buf_free(take sse_buf)
+    with cown mb = try mailbox_new() {
+        mailbox_push_rpc(mb, "frame1")
+        expect(mailbox_add_tick(mb))
+        with var batch = try mailbox_wait_drain(mb) {
+            expect_eq(drained_ticks(read batch), 1)
+            expect_eq(drained_rpc_count(read batch), 1)
+        } close drained_batch_free(take batch)
+        mailbox_shutdown(mb)
+        expect(mailbox_is_shutdown(mb))
+    } close mailbox_free(take mb)
+    with cown wh = try watch_hub_new() {
+        watch_hub_push(wh, read WatchEvent { rev: 3, kind: WATCH_DEL, key: "k", val: "" })
+        with var evs = try watch_hub_wait_since(wh, 3) {
+            expect_eq(list_len(read evs), 1)
+        } close list_free(take evs)
+        watch_hub_shutdown(wh)
+    } close watch_hub_free(take wh)
+}
