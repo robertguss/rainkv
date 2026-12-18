@@ -1,0 +1,248 @@
+module Linearizability
+
+import WireProto
+
+pub const OP_PUT: Int = 1
+pub const OP_GET: Int = 2
+pub const OP_DEL: Int = 3
+pub const OP_CAS: Int = 4
+
+pub struct OpRecord {
+    op_id: Int,
+    kind: Int,
+    key: Bytes,
+    val: Bytes,
+    exp_val: Bytes,
+    start_tick: Int,
+    end_tick: Int,
+    completed: Bool,
+    ok_flag: Bool,
+    ret_found: Bool,
+    ret_val: Bytes
+}
+
+fn bit_i(i: Int) -> Int {
+    if i < 0 or i >= 58 {
+        return 0
+    }
+    return 1 << i
+}
+
+fn make_memo_key(mask: Int, found: Bool, val: read Bytes) -> Result(Bytes, Int) {
+    var b = try buf_new(16 + bytes_len(read val))
+    errdefer buf_free(take b)
+    _ = try WireProto.append_i64(inout b, mask) else 2
+    var fbyte = 0
+    if found {
+        fbyte = 1
+    }
+    _ = try WireProto.append_u8(inout b, fbyte) else 2
+    _ = try WireProto.append_len_bytes(inout b, read val) else 2
+    let out = try WireProto.buf_finish_bytes(read b) else 2
+    buf_free(take b)
+    return ok(out)
+}
+
+fn is_minimal_next(ops: read List(OpRecord), applied: Int, cand_i: Int) -> Result(Bool, Int) {
+    let ci = try list_get(read ops, cand_i)
+    let n = list_len(read ops)
+    var j = 0
+    while j < n {
+        if j != cand_i and (applied & bit_i(j)) == 0 {
+            let cj = try list_get(read ops, j)
+            if cj.completed and cj.end_tick < ci.start_tick {
+                return ok(false)
+            }
+        }
+        j = j + 1
+    }
+    return ok(true)
+}
+
+fn dfs_key(
+    ops: read List(OpRecord),
+    req_mask: Int,
+    applied: Int,
+    cur_found: Bool,
+    cur_val: read Bytes,
+    visited: inout Map(Bytes, Int),
+    budget: inout Int
+) -> Result(Bool, Int) {
+    if (applied & req_mask) == req_mask {
+        return ok(true)
+    }
+    if budget <= 0 {
+        return ok(false)
+    }
+    budget = budget -% 1
+    let mkey = try make_memo_key(applied, cur_found, read cur_val)
+    if map_has(read visited, read mkey) {
+        return ok(false)
+    }
+    _ = try map_put(inout visited, mkey, 1)
+    let n = list_len(read ops)
+    var i = 0
+    while i < n {
+        let bi = bit_i(i)
+        if (applied & bi) == 0 {
+            let eligible = try is_minimal_next(read ops, applied, i)
+            if eligible {
+                let op = try list_get(read ops, i)
+                var can_step = false
+                var next_found = cur_found
+                var next_val = ""
+                if op.kind == OP_GET {
+                    if op.completed {
+                        if op.ret_found == cur_found {
+                            if not cur_found or bytes_eq(read cur_val, read op.ret_val) {
+                                can_step = true
+                                next_found = cur_found
+                                next_val = try bytes_clone(read cur_val)
+                            }
+                        }
+                    } else {
+                        can_step = true
+                        next_found = cur_found
+                        next_val = try bytes_clone(read cur_val)
+                    }
+                } else if op.kind == OP_PUT {
+                    can_step = true
+                    next_found = true
+                    next_val = try bytes_clone(read op.val)
+                } else if op.kind == OP_DEL {
+                    can_step = true
+                    next_found = false
+                    next_val = ""
+                } else if op.kind == OP_CAS {
+                    let matched = (cur_found and bytes_eq(read cur_val, read op.exp_val)) or (not cur_found and bytes_len(read op.exp_val) == 0)
+                    if op.completed {
+                        if matched == op.ok_flag {
+                            can_step = true
+                            if matched {
+                                next_found = true
+                                next_val = try bytes_clone(read op.val)
+                            } else {
+                                next_found = cur_found
+                                next_val = try bytes_clone(read cur_val)
+                            }
+                        }
+                    } else {
+                        can_step = true
+                        if matched {
+                            next_found = true
+                            next_val = try bytes_clone(read op.val)
+                        } else {
+                            next_found = cur_found
+                            next_val = try bytes_clone(read cur_val)
+                        }
+                    }
+                }
+                if can_step {
+                    let hit = try dfs_key(
+                        read ops,
+                        req_mask,
+                        applied | bi,
+                        next_found,
+                        read next_val,
+                        inout visited,
+                        inout budget
+                    )
+                    if hit {
+                        return ok(true)
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return ok(false)
+}
+
+fn check_single_key(ops: read List(OpRecord)) -> Result(Bool, Int) {
+    let n = list_len(read ops)
+    if n == 0 {
+        return ok(true)
+    }
+    if n > 56 {
+        return err(3)
+    }
+    var req_mask = 0
+    var i = 0
+    while i < n {
+        let op = try list_get(read ops, i)
+        if op.completed {
+            req_mask = req_mask | bit_i(i)
+        }
+        i = i + 1
+    }
+    var visited = try map_new(Bytes, Int, 128)
+    errdefer map_free(take visited)
+    var budget = 50000
+    let ok_lin = try dfs_key(read ops, req_mask, 0, false, "", inout visited, inout budget)
+    map_free(take visited)
+    return ok(ok_lin)
+}
+
+pub fn check_linearizable(all_ops: read List(OpRecord)) -> Result(Bool, Int) {
+    var seen_keys = try map_new(Bytes, Int, 16)
+    errdefer map_free(take seen_keys)
+    var i = 0
+    while i < list_len(read all_ops) {
+        let op = try list_get(read all_ops, i)
+        if not map_has(read seen_keys, read op.key) {
+            let kc = try bytes_clone(read op.key)
+            _ = try map_put(inout seen_keys, kc, 1)
+        }
+        i = i + 1
+    }
+    var keys = try map_keys(read seen_keys)
+    errdefer list_free(take keys)
+    var ki = 0
+    while ki < list_len(read keys) {
+        let k = try list_get(read keys, ki)
+        var sub = try list_new(OpRecord, 32)
+        errdefer list_free(take sub)
+        var j = 0
+        while j < list_len(read all_ops) {
+            let op = try list_get(read all_ops, j)
+            if bytes_eq(read op.key, read k) {
+                _ = try list_push(inout sub, op)
+            }
+            j = j + 1
+        }
+        let ok_k = try check_single_key(read sub)
+        list_free(take sub)
+        if not ok_k {
+            list_free(take keys)
+            map_free(take seen_keys)
+            return ok(false)
+        }
+        ki = ki + 1
+    }
+    list_free(take keys)
+    map_free(take seen_keys)
+    return ok(true)
+}
+
+test "linearizability oracle accepts concurrent + uncertain writes and rejects stale reads and split-brain cas" {
+    var good = try list_new(OpRecord, 8)
+    errdefer list_free(take good)
+    _ = try list_push(inout good, OpRecord { op_id: 1, kind: OP_PUT, key: "k", val: "v1", exp_val: "", start_tick: 1, end_tick: 5, completed: true, ok_flag: true, ret_found: true, ret_val: "v1" })
+    _ = try list_push(inout good, OpRecord { op_id: 2, kind: OP_PUT, key: "k", val: "v2", exp_val: "", start_tick: 3, end_tick: 10, completed: false, ok_flag: false, ret_found: false, ret_val: "" })
+    _ = try list_push(inout good, OpRecord { op_id: 3, kind: OP_GET, key: "k", val: "", exp_val: "", start_tick: 6, end_tick: 8, completed: true, ok_flag: true, ret_found: true, ret_val: "v2" })
+    expect(try check_linearizable(read good))
+    list_free(take good)
+    var stale = try list_new(OpRecord, 8)
+    errdefer list_free(take stale)
+    _ = try list_push(inout stale, OpRecord { op_id: 1, kind: OP_PUT, key: "k", val: "v1", exp_val: "", start_tick: 1, end_tick: 3, completed: true, ok_flag: true, ret_found: true, ret_val: "v1" })
+    _ = try list_push(inout stale, OpRecord { op_id: 2, kind: OP_PUT, key: "k", val: "v2", exp_val: "", start_tick: 4, end_tick: 6, completed: true, ok_flag: true, ret_found: true, ret_val: "v2" })
+    _ = try list_push(inout stale, OpRecord { op_id: 3, kind: OP_GET, key: "k", val: "", exp_val: "", start_tick: 7, end_tick: 9, completed: true, ok_flag: true, ret_found: true, ret_val: "v1" })
+    expect(not try check_linearizable(read stale))
+    list_free(take stale)
+    var split_cas = try list_new(OpRecord, 8)
+    errdefer list_free(take split_cas)
+    _ = try list_push(inout split_cas, OpRecord { op_id: 1, kind: OP_CAS, key: "lock", val: "a", exp_val: "", start_tick: 1, end_tick: 5, completed: true, ok_flag: true, ret_found: true, ret_val: "a" })
+    _ = try list_push(inout split_cas, OpRecord { op_id: 2, kind: OP_CAS, key: "lock", val: "b", exp_val: "", start_tick: 2, end_tick: 6, completed: true, ok_flag: true, ret_found: true, ret_val: "b" })
+    expect(not try check_linearizable(read split_cas))
+    list_free(take split_cas)
+}
