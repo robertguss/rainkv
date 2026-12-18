@@ -409,7 +409,7 @@ pub fn decode_entries_blob(raw: read Bytes) -> Result(List(LogEntry), ProtoError
     if cnt < 0 or cnt > 100000 {
         return err(ProtoError.InvalidTag)
     }
-    var out = try list_new(LogEntry, cnt) else ProtoError.Oom
+    var out = try list_new(LogEntry, cnt + 1) else ProtoError.Oom
     errdefer list_free(take out)
     var i = 0
     while i < cnt {

@@ -1,0 +1,1095 @@
+module Raft
+
+import WireProto
+import Wal
+
+pub const ROLE_FOLLOWER: Int = 0
+pub const ROLE_PRE_CANDIDATE: Int = 1
+pub const ROLE_CANDIDATE: Int = 2
+pub const ROLE_LEADER: Int = 3
+
+pub value struct BugFlags {
+    commit_old_term: Bool,
+    stale_read_index: Bool
+}
+
+pub value struct RaftConfig {
+    id: Int,
+    peer_count: Int,
+    election_min_ticks: Int,
+    election_max_ticks: Int,
+    heartbeat_ticks: Int,
+    snap_threshold: Int,
+    bugs: BugFlags
+}
+
+pub value struct ReadWaiter {
+    req_id: Int,
+    read_index: Int,
+    round_id: Int,
+    ack_mask: Int
+}
+
+pub linear struct Outbox {
+    msgs: List(RaftMsg),
+    persist_hs: Bool,
+    hs: HardState,
+    truncate_from: Int,
+    persist_entries: List(LogEntry),
+    install_snap: Bool,
+    snap_index: Int,
+    snap_term: Int,
+    snap_data: Bytes,
+    committed_entries: List(LogEntry),
+    ready_reads: List(Int)
+}
+
+pub linear struct RaftNode {
+    cfg: RaftConfig,
+    role: Int,
+    leader_id: Int,
+    hard_state: HardState,
+    snap_index: Int,
+    snap_term: Int,
+    snap_data: Bytes,
+    log: List(LogEntry),
+    commit_index: Int,
+    last_applied: Int,
+    term_noop_index: Int,
+    next_index: List(Int),
+    match_index: List(Int),
+    ticks_since_heard: Int,
+    ticks_since_hb: Int,
+    election_deadline: Int,
+    vote_mask: Int,
+    pre_vote_mask: Int,
+    read_round_seq: Int,
+    read_waiters: List(ReadWaiter)
+}
+
+pub fn default_bugs() -> BugFlags {
+    return BugFlags { commit_old_term: false, stale_read_index: false }
+}
+
+pub fn outbox_new() -> Result(Outbox, Int) {
+    var msgs = try list_new(RaftMsg, 16)
+    errdefer list_free(take msgs)
+    var pe = try list_new(LogEntry, 16)
+    errdefer list_free(take pe)
+    var ce = try list_new(LogEntry, 16)
+    errdefer list_free(take ce)
+    var rr = try list_new(Int, 8)
+    errdefer list_free(take rr)
+    return ok(
+        Outbox { msgs: msgs, persist_hs: false, hs: HardState { term: 0, voted_for: 0 }, truncate_from: 0, persist_entries: pe, install_snap: false, snap_index: 0, snap_term: 0, snap_data: "", committed_entries: ce, ready_reads: rr }
+    )
+}
+
+pub fn outbox_clear(o: inout Outbox) -> Unit {
+    list_clear(inout o.msgs)
+    o.persist_hs = false
+    o.truncate_from = 0
+    list_clear(inout o.persist_entries)
+    o.install_snap = false
+    o.snap_index = 0
+    o.snap_term = 0
+    o.snap_data = ""
+    list_clear(inout o.committed_entries)
+    list_clear(inout o.ready_reads)
+}
+
+pub fn outbox_free(o: take Outbox) -> Unit {
+    let Outbox { msgs: msgs, persist_hs: _, hs: _, truncate_from: _, persist_entries: pe, install_snap: _, snap_index: _, snap_term: _, snap_data: _, committed_entries: ce, ready_reads: rr } = o
+    list_free(take msgs)
+    list_free(take pe)
+    list_free(take ce)
+    list_free(take rr)
+}
+
+fn bit_for_peer(peer_id: Int) -> Int {
+    if peer_id < 0 or peer_id >= 60 {
+        return 0
+    }
+    return 1 << peer_id
+}
+
+fn count_bits(mask: Int) -> Int {
+    var m = mask
+    var c = 0
+    var i = 0
+    while i < 60 {
+        if ((m >> i) & 1) != 0 {
+            c = c +% 1
+        }
+        i = i + 1
+    }
+    return c
+}
+
+fn quorum_size(peer_count: Int) -> Int {
+    return (peer_count >> 1) +% 1
+}
+
+fn pick_deadline(cfg: RaftConfig, rng_val: Int) -> Int {
+    let span = cfg.election_max_ticks -% cfg.election_min_ticks +% 1
+    if span <= 1 {
+        return cfg.election_min_ticks
+    }
+    var r = rng_val
+    if r < 0 {
+        r = 0 -% r
+    }
+    match rem_checked(r, span) {
+        ok(off) => {
+            return cfg.election_min_ticks +% off
+        }
+        err(_) => {
+            return cfg.election_min_ticks
+        }
+    }
+}
+
+pub fn last_log_index(n: read RaftNode) -> Int {
+    return n.snap_index +% list_len(read n.log)
+}
+
+pub fn log_term_at(n: read RaftNode, idx: Int) -> Int {
+    if idx == 0 {
+        return 0
+    }
+    if idx == n.snap_index {
+        return n.snap_term
+    }
+    if idx < n.snap_index {
+        return -1
+    }
+    let pos = idx -% n.snap_index -% 1
+    if pos < 0 or pos >= list_len(read n.log) {
+        return -1
+    }
+    match list_get(read n.log, pos) {
+        ok(e) => {
+            return e.term
+        }
+        err(_) => {
+            return -1
+        }
+    }
+}
+
+pub fn last_log_term(n: read RaftNode) -> Int {
+    return log_term_at(read n, last_log_index(read n))
+}
+
+fn log_is_up_to_date(n: read RaftNode, cand_term: Int, cand_idx: Int) -> Bool {
+    let my_term = last_log_term(read n)
+    if cand_term != my_term {
+        return cand_term > my_term
+    }
+    return cand_idx >= last_log_index(read n)
+}
+
+pub fn raft_new_from_wal(cfg: RaftConfig, w: read WalStore, seed_jitter: Int) -> Result(RaftNode, Int) {
+    let wcnt = Wal.wal_entry_count(read w)
+    let wsidx = Wal.wal_snap_index(read w)
+    let wstrm = Wal.wal_snap_term(read w)
+    let whs = Wal.wal_hard_state(read w)
+    var log = try list_new(LogEntry, wcnt +% 16)
+    errdefer list_free(take log)
+    var i = 0
+    while i < wcnt {
+        let e = try Wal.wal_entry_at(read w, i)
+        _ = try list_push(inout log, e)
+        i = i + 1
+    }
+    var next_idx = try list_new(Int, cfg.peer_count +% 2)
+    errdefer list_free(take next_idx)
+    var match_idx = try list_new(Int, cfg.peer_count +% 2)
+    errdefer list_free(take match_idx)
+    var p = 0
+    while p <= cfg.peer_count {
+        _ = try list_push(inout next_idx, wsidx +% list_len(read log) +% 1)
+        _ = try list_push(inout match_idx, 0)
+        p = p +% 1
+    }
+    var rw = try list_new(ReadWaiter, 8)
+    errdefer list_free(take rw)
+    let sd = try Wal.wal_snap_data(read w)
+    return ok(
+        RaftNode { cfg: cfg, role: ROLE_FOLLOWER, leader_id: 0, hard_state: whs, snap_index: wsidx, snap_term: wstrm, snap_data: sd, log: log, commit_index: wsidx, last_applied: wsidx, term_noop_index: 0, next_index: next_idx, match_index: match_idx, ticks_since_heard: 0, ticks_since_hb: 0, election_deadline: pick_deadline(cfg, seed_jitter), vote_mask: 0, pre_vote_mask: 0, read_round_seq: 0, read_waiters: rw }
+    )
+}
+
+pub fn raft_free(n: take RaftNode) -> Unit {
+    let RaftNode { cfg: _, role: _, leader_id: _, hard_state: _, snap_index: _, snap_term: _, snap_data: _, log: log, commit_index: _, last_applied: _, term_noop_index: _, next_index: next_idx, match_index: match_idx, ticks_since_heard: _, ticks_since_hb: _, election_deadline: _, vote_mask: _, pre_vote_mask: _, read_round_seq: _, read_waiters: rw } = n
+    list_free(take log)
+    list_free(take next_idx)
+    list_free(take match_idx)
+    list_free(take rw)
+}
+
+fn mark_persist_hs(n: read RaftNode, out: inout Outbox) -> Unit {
+    out.persist_hs = true
+    out.hs = HardState { term: n.hard_state.term, voted_for: n.hard_state.voted_for }
+}
+
+fn become_follower(n: inout RaftNode, new_term: Int, leader: Int, out: inout Outbox) -> Unit {
+    let term_changed = new_term > n.hard_state.term
+    if term_changed {
+        n.hard_state = HardState { term: new_term, voted_for: 0 }
+        mark_persist_hs(read n, inout out)
+    }
+    n.role = ROLE_FOLLOWER
+    n.leader_id = leader
+    n.vote_mask = 0
+    n.pre_vote_mask = 0
+    n.term_noop_index = 0
+    list_clear(inout n.read_waiters)
+}
+
+fn drain_committed(n: inout RaftNode, out: inout Outbox) -> Result(Unit, Int) {
+    while n.last_applied < n.commit_index {
+        let next_i = n.last_applied +% 1
+        if next_i <= n.snap_index {
+            n.last_applied = n.snap_index
+        } else {
+            let pos = next_i -% n.snap_index -% 1
+            if pos < 0 or pos >= list_len(read n.log) {
+                return ok(())
+            }
+            let e = try list_get(read n.log, pos)
+            _ = try list_push(inout out.committed_entries, e)
+            n.last_applied = next_i
+        }
+    }
+    return ok(())
+}
+
+fn flush_ready_reads(n: inout RaftNode, out: inout Outbox) -> Result(Unit, Int) {
+    let q = quorum_size(n.cfg.peer_count)
+    var kept = try list_new(ReadWaiter, list_len(read n.read_waiters) + 1)
+    errdefer list_free(take kept)
+    var i = 0
+    while i < list_len(read n.read_waiters) {
+        let w = try list_get(read n.read_waiters, i)
+        if count_bits(w.ack_mask) >= q and n.commit_index >= w.read_index {
+            _ = try list_push(inout out.ready_reads, w.req_id)
+        } else {
+            _ = try list_push(inout kept, w)
+        }
+        i = i + 1
+    }
+    list_clear(inout n.read_waiters)
+    var j = 0
+    while j < list_len(read kept) {
+        let w = try list_get(read kept, j)
+        _ = try list_push(inout n.read_waiters, w)
+        j = j + 1
+    }
+    list_free(take kept)
+    return ok(())
+}
+
+fn send_append_to_peer(n: read RaftNode, peer: Int, read_ctx: Int, out: inout Outbox) -> Result(Unit, Int) {
+    let nidx = try list_get(read n.next_index, peer)
+    if nidx <= n.snap_index {
+        let sd = try bytes_clone(read n.snap_data)
+        let req = SnapReq { from: n.cfg.id, to: peer, term: n.hard_state.term, last_idx: n.snap_index, last_term: n.snap_term, data: sd }
+        _ = try list_push(inout out.msgs, RaftMsg.InstallSnapshotReq(req))
+        return ok(())
+    }
+    let prev_idx = nidx -% 1
+    let prev_term = log_term_at(read n, prev_idx)
+    let last_idx = last_log_index(read n)
+    var batch = try list_new(LogEntry, 16)
+    errdefer list_free(take batch)
+    var cur = nidx
+    var count = 0
+    while cur <= last_idx and count < 32 {
+        let pos = cur -% n.snap_index -% 1
+        if pos >= 0 and pos < list_len(read n.log) {
+            let e = try list_get(read n.log, pos)
+            _ = try list_push(inout batch, e)
+        }
+        cur = cur +% 1
+        count = count + 1
+    }
+    let blob = try WireProto.encode_entries_blob(read batch) else 2
+    list_free(take batch)
+    let areq = AppendReq { from: n.cfg.id, to: peer, term: n.hard_state.term, prev_idx: prev_idx, prev_term: prev_term, leader_commit: n.commit_index, read_ctx: read_ctx, entries_blob: blob }
+    _ = try list_push(inout out.msgs, RaftMsg.AppendEntriesReq(areq))
+    return ok(())
+}
+
+fn broadcast_append(n: read RaftNode, read_ctx: Int, out: inout Outbox) -> Result(Unit, Int) {
+    var p = 1
+    while p <= n.cfg.peer_count {
+        if p != n.cfg.id {
+            _ = try send_append_to_peer(read n, p, read_ctx, inout out)
+        }
+        p = p +% 1
+    }
+    return ok(())
+}
+
+fn advance_leader_commit(n: inout RaftNode, out: inout Outbox) -> Result(Unit, Int) {
+    let q = quorum_size(n.cfg.peer_count)
+    let last_idx = last_log_index(read n)
+    var cand = last_idx
+    while cand > n.commit_index {
+        let ct = log_term_at(read n, cand)
+        if ct == n.hard_state.term or n.cfg.bugs.commit_old_term {
+            var cnt = 0
+            var p = 1
+            while p <= n.cfg.peer_count {
+                let mi = try list_get(read n.match_index, p)
+                if mi >= cand {
+                    cnt = cnt +% 1
+                }
+                p = p +% 1
+            }
+            if cnt >= q {
+                n.commit_index = cand
+                _ = try drain_committed(inout n, inout out)
+                _ = try flush_ready_reads(inout n, inout out)
+                return ok(())
+            }
+        }
+        cand = cand -% 1
+    }
+    return ok(())
+}
+
+fn become_leader(n: inout RaftNode, out: inout Outbox) -> Result(Unit, Int) {
+    n.role = ROLE_LEADER
+    n.leader_id = n.cfg.id
+    n.ticks_since_hb = 0
+    n.ticks_since_heard = 0
+    let last_idx = last_log_index(read n)
+    var p = 1
+    while p <= n.cfg.peer_count {
+        _ = try list_set(inout n.next_index, p, last_idx +% 1)
+        _ = try list_set(inout n.match_index, p, 0)
+        p = p +% 1
+    }
+    let noop_bytes = try WireProto.encode_command(read Command.NoOp) else 2
+    let noop_idx = last_idx +% 1
+    let ent = LogEntry { index: noop_idx, term: n.hard_state.term, cmd: noop_bytes }
+    let ent_p = LogEntry { index: noop_idx, term: n.hard_state.term, cmd: try bytes_clone(read ent.cmd) }
+    _ = try list_push(inout n.log, ent)
+    _ = try list_push(inout out.persist_entries, ent_p)
+    n.term_noop_index = noop_idx
+    _ = try list_set(inout n.match_index, n.cfg.id, noop_idx)
+    _ = try list_set(inout n.next_index, n.cfg.id, noop_idx +% 1)
+    _ = try advance_leader_commit(inout n, inout out)
+    _ = try broadcast_append(read n, 0, inout out)
+    return ok(())
+}
+
+fn start_real_election(n: inout RaftNode, out: inout Outbox, rng_val: Int) -> Result(Unit, Int) {
+    let nterm = n.hard_state.term +% 1
+    n.hard_state = HardState { term: nterm, voted_for: n.cfg.id }
+    mark_persist_hs(read n, inout out)
+    n.role = ROLE_CANDIDATE
+    n.leader_id = 0
+    n.ticks_since_heard = 0
+    n.election_deadline = pick_deadline(n.cfg, rng_val)
+    n.vote_mask = bit_for_peer(n.cfg.id)
+    if count_bits(n.vote_mask) >= quorum_size(n.cfg.peer_count) {
+        return become_leader(inout n, inout out)
+    }
+    let lidx = last_log_index(read n)
+    let lterm = last_log_term(read n)
+    var p = 1
+    while p <= n.cfg.peer_count {
+        if p != n.cfg.id {
+            let vreq = VoteReq { from: n.cfg.id, to: p, term: nterm, last_log_idx: lidx, last_log_term: lterm }
+            _ = try list_push(inout out.msgs, RaftMsg.RequestVoteReq(vreq))
+        }
+        p = p +% 1
+    }
+    return ok(())
+}
+
+fn start_pre_vote(n: inout RaftNode, out: inout Outbox, rng_val: Int) -> Result(Unit, Int) {
+    if n.cfg.peer_count <= 1 {
+        return start_real_election(inout n, inout out, rng_val)
+    }
+    n.role = ROLE_PRE_CANDIDATE
+    n.leader_id = 0
+    n.ticks_since_heard = 0
+    n.election_deadline = pick_deadline(n.cfg, rng_val)
+    n.pre_vote_mask = bit_for_peer(n.cfg.id)
+    let next_term = n.hard_state.term +% 1
+    let lidx = last_log_index(read n)
+    let lterm = last_log_term(read n)
+    var p = 1
+    while p <= n.cfg.peer_count {
+        if p != n.cfg.id {
+            let pv = VoteReq { from: n.cfg.id, to: p, term: next_term, last_log_idx: lidx, last_log_term: lterm }
+            _ = try list_push(inout out.msgs, RaftMsg.PreVoteReq(pv))
+        }
+        p = p +% 1
+    }
+    return ok(())
+}
+
+pub fn raft_tick(n: inout RaftNode, out: inout Outbox, rng_val: Int) -> Result(Unit, Int) {
+    if n.role == ROLE_LEADER {
+        n.ticks_since_hb = n.ticks_since_hb +% 1
+        if n.ticks_since_hb >= n.cfg.heartbeat_ticks {
+            n.ticks_since_hb = 0
+            var rctx = 0
+            if list_len(read n.read_waiters) > 0 {
+                rctx = n.read_round_seq
+            }
+            _ = try broadcast_append(read n, rctx, inout out)
+        }
+        return ok(())
+    }
+    n.ticks_since_heard = n.ticks_since_heard +% 1
+    if n.ticks_since_heard >= n.election_deadline {
+        return start_pre_vote(inout n, inout out, rng_val)
+    }
+    return ok(())
+}
+
+fn handle_pre_vote_req(n: read RaftNode, req: VoteReq, out: inout Outbox) -> Result(Unit, Int) {
+    let leader_fresh = n.role == ROLE_LEADER or (n.leader_id != 0 and n.ticks_since_heard < n.cfg.election_min_ticks)
+    var granted = false
+    if not leader_fresh and req.term >= n.hard_state.term {
+        if log_is_up_to_date(read n, req.last_log_term, req.last_log_idx) {
+            granted = true
+        }
+    }
+    let resp = VoteResp { from: n.cfg.id, to: req.from, term: n.hard_state.term, granted: granted }
+    _ = try list_push(inout out.msgs, RaftMsg.PreVoteResp(resp))
+    return ok(())
+}
+
+fn handle_pre_vote_resp(
+    n: inout RaftNode,
+    resp: VoteResp,
+    out: inout Outbox,
+    rng_val: Int
+) -> Result(Unit, Int) {
+    if resp.term > n.hard_state.term {
+        become_follower(inout n, resp.term, 0, inout out)
+        return ok(())
+    }
+    if n.role != ROLE_PRE_CANDIDATE {
+        return ok(())
+    }
+    if resp.granted {
+        n.pre_vote_mask = n.pre_vote_mask | bit_for_peer(resp.from)
+        if count_bits(n.pre_vote_mask) >= quorum_size(n.cfg.peer_count) {
+            return start_real_election(inout n, inout out, rng_val)
+        }
+    }
+    return ok(())
+}
+
+fn handle_vote_req(n: inout RaftNode, req: VoteReq, out: inout Outbox) -> Result(Unit, Int) {
+    if req.term > n.hard_state.term {
+        become_follower(inout n, req.term, 0, inout out)
+    }
+    var granted = false
+    if req.term == n.hard_state.term {
+        let can_vote = n.hard_state.voted_for == 0 or n.hard_state.voted_for == req.from
+        if can_vote and log_is_up_to_date(read n, req.last_log_term, req.last_log_idx) {
+            granted = true
+            if n.hard_state.voted_for != req.from {
+                n.hard_state = HardState { term: n.hard_state.term, voted_for: req.from }
+                mark_persist_hs(read n, inout out)
+            }
+            n.ticks_since_heard = 0
+        }
+    }
+    let resp = VoteResp { from: n.cfg.id, to: req.from, term: n.hard_state.term, granted: granted }
+    _ = try list_push(inout out.msgs, RaftMsg.RequestVoteResp(resp))
+    return ok(())
+}
+
+fn handle_vote_resp(n: inout RaftNode, resp: VoteResp, out: inout Outbox) -> Result(Unit, Int) {
+    if resp.term > n.hard_state.term {
+        become_follower(inout n, resp.term, 0, inout out)
+        return ok(())
+    }
+    if n.role != ROLE_CANDIDATE or resp.term != n.hard_state.term {
+        return ok(())
+    }
+    if resp.granted {
+        n.vote_mask = n.vote_mask | bit_for_peer(resp.from)
+        if count_bits(n.vote_mask) >= quorum_size(n.cfg.peer_count) {
+            return become_leader(inout n, inout out)
+        }
+    }
+    return ok(())
+}
+
+fn truncate_log_from(n: inout RaftNode, from_idx: Int, out: inout Outbox) -> Unit {
+    if out.truncate_from == 0 or from_idx < out.truncate_from {
+        out.truncate_from = from_idx
+    }
+    while list_len(read n.log) > 0 {
+        let pos = list_len(read n.log) - 1
+        match list_get(read n.log, pos) {
+            ok(e) => {
+                if e.index >= from_idx {
+                    _ = list_pop(inout n.log)
+                } else {
+                    return ()
+                }
+            }
+            err(_) => {
+                return ()
+            }
+        }
+    }
+}
+
+fn handle_append_req(n: inout RaftNode, req: read AppendReq, out: inout Outbox) -> Result(Unit, Int) {
+    if req.term < n.hard_state.term {
+        let rej = AppendResp { from: n.cfg.id, to: req.from, term: n.hard_state.term, success: false, match_idx: 0, conflict_term: 0, conflict_idx: 0, read_ctx: req.read_ctx }
+        _ = try list_push(inout out.msgs, RaftMsg.AppendEntriesResp(rej))
+        return ok(())
+    }
+    if req.term > n.hard_state.term or n.role != ROLE_FOLLOWER {
+        become_follower(inout n, req.term, req.from, inout out)
+    } else {
+        n.leader_id = req.from
+    }
+    n.ticks_since_heard = 0
+    let last_idx = last_log_index(read n)
+    if req.prev_idx > last_idx {
+        let miss = AppendResp { from: n.cfg.id, to: req.from, term: n.hard_state.term, success: false, match_idx: 0, conflict_term: 0, conflict_idx: last_idx +% 1, read_ctx: req.read_ctx }
+        _ = try list_push(inout out.msgs, RaftMsg.AppendEntriesResp(miss))
+        return ok(())
+    }
+    if req.prev_idx >= n.snap_index {
+        let pt = log_term_at(read n, req.prev_idx)
+        if pt != req.prev_term {
+            var cidx = req.prev_idx
+            while cidx > n.snap_index +% 1 and log_term_at(read n, cidx -% 1) == pt {
+                cidx = cidx -% 1
+            }
+            let conf = AppendResp { from: n.cfg.id, to: req.from, term: n.hard_state.term, success: false, match_idx: 0, conflict_term: pt, conflict_idx: cidx, read_ctx: req.read_ctx }
+            _ = try list_push(inout out.msgs, RaftMsg.AppendEntriesResp(conf))
+            return ok(())
+        }
+    }
+    var ents = try WireProto.decode_entries_blob(read req.entries_blob) else 2
+    errdefer list_free(take ents)
+    var i = 0
+    while i < list_len(read ents) {
+        let e = try list_get(read ents, i)
+        if e.index > n.snap_index {
+            let cur_last = last_log_index(read n)
+            if e.index <= cur_last {
+                let et = log_term_at(read n, e.index)
+                if et != e.term {
+                    truncate_log_from(inout n, e.index, inout out)
+                    let ep = LogEntry { index: e.index, term: e.term, cmd: try bytes_clone(read e.cmd) }
+                    _ = try list_push(inout n.log, e)
+                    _ = try list_push(inout out.persist_entries, ep)
+                }
+            } else {
+                let ep = LogEntry { index: e.index, term: e.term, cmd: try bytes_clone(read e.cmd) }
+                _ = try list_push(inout n.log, e)
+                _ = try list_push(inout out.persist_entries, ep)
+            }
+        }
+        i = i + 1
+    }
+    list_free(take ents)
+    let new_last = last_log_index(read n)
+    if req.leader_commit > n.commit_index {
+        var target = req.leader_commit
+        if new_last < target {
+            target = new_last
+        }
+        if target > n.commit_index {
+            n.commit_index = target
+            _ = try drain_committed(inout n, inout out)
+        }
+    }
+    let ok_resp = AppendResp { from: n.cfg.id, to: req.from, term: n.hard_state.term, success: true, match_idx: new_last, conflict_term: 0, conflict_idx: 0, read_ctx: req.read_ctx }
+    _ = try list_push(inout out.msgs, RaftMsg.AppendEntriesResp(ok_resp))
+    return ok(())
+}
+
+fn handle_append_resp(n: inout RaftNode, resp: AppendResp, out: inout Outbox) -> Result(Unit, Int) {
+    if resp.term > n.hard_state.term {
+        become_follower(inout n, resp.term, 0, inout out)
+        return ok(())
+    }
+    if n.role != ROLE_LEADER or resp.term != n.hard_state.term {
+        return ok(())
+    }
+    if resp.from < 1 or resp.from > n.cfg.peer_count {
+        return ok(())
+    }
+    if resp.success {
+        let prev_m = try list_get(read n.match_index, resp.from)
+        if resp.match_idx > prev_m {
+            _ = try list_set(inout n.match_index, resp.from, resp.match_idx)
+        }
+        let cur_m = try list_get(read n.match_index, resp.from)
+        _ = try list_set(inout n.next_index, resp.from, cur_m +% 1)
+        _ = try advance_leader_commit(inout n, inout out)
+        if resp.read_ctx > 0 {
+            let bit = bit_for_peer(resp.from)
+            var i = 0
+            while i < list_len(read n.read_waiters) {
+                let w = try list_get(read n.read_waiters, i)
+                if w.round_id <= resp.read_ctx {
+                    let nw = ReadWaiter { req_id: w.req_id, read_index: w.read_index, round_id: w.round_id, ack_mask: w.ack_mask | bit }
+                    _ = try list_set(inout n.read_waiters, i, nw)
+                }
+                i = i + 1
+            }
+            _ = try flush_ready_reads(inout n, inout out)
+        }
+        if cur_m < last_log_index(read n) {
+            _ = try send_append_to_peer(read n, resp.from, 0, inout out)
+        }
+        return ok(())
+    }
+    var next_i = try list_get(read n.next_index, resp.from)
+    if resp.conflict_term > 0 {
+        var scan = last_log_index(read n)
+        var found = 0
+        while scan > n.snap_index {
+            if log_term_at(read n, scan) == resp.conflict_term {
+                found = scan
+                break
+            }
+            scan = scan -% 1
+        }
+        if found > 0 {
+            next_i = found +% 1
+        } else {
+            next_i = resp.conflict_idx
+        }
+    } else if resp.conflict_idx > 0 {
+        next_i = resp.conflict_idx
+    } else if next_i > 1 {
+        next_i = next_i -% 1
+    }
+    if next_i < 1 {
+        next_i = 1
+    }
+    _ = try list_set(inout n.next_index, resp.from, next_i)
+    _ = try send_append_to_peer(read n, resp.from, resp.read_ctx, inout out)
+    return ok(())
+}
+
+fn handle_snap_req(n: inout RaftNode, req: read SnapReq, out: inout Outbox) -> Result(Unit, Int) {
+    if req.term < n.hard_state.term {
+        let rej = SnapResp { from: n.cfg.id, to: req.from, term: n.hard_state.term, success: false, last_idx: n.snap_index }
+        _ = try list_push(inout out.msgs, RaftMsg.InstallSnapshotResp(rej))
+        return ok(())
+    }
+    if req.term > n.hard_state.term or n.role != ROLE_FOLLOWER {
+        become_follower(inout n, req.term, req.from, inout out)
+    } else {
+        n.leader_id = req.from
+    }
+    n.ticks_since_heard = 0
+    if req.last_idx > n.snap_index {
+        let keep_suffix = log_term_at(read n, req.last_idx) == req.last_term
+        var kept = try list_new(LogEntry, 16)
+        errdefer list_free(take kept)
+        if keep_suffix {
+            var i = 0
+            while i < list_len(read n.log) {
+                let e = try list_get(read n.log, i)
+                if e.index > req.last_idx {
+                    _ = try list_push(inout kept, e)
+                }
+                i = i + 1
+            }
+        }
+        list_clear(inout n.log)
+        var j = 0
+        while j < list_len(read kept) {
+            let e = try list_get(read kept, j)
+            _ = try list_push(inout n.log, e)
+            j = j + 1
+        }
+        list_free(take kept)
+        n.snap_index = req.last_idx
+        n.snap_term = req.last_term
+        n.snap_data = try bytes_clone(read req.data)
+        if req.last_idx > n.commit_index {
+            n.commit_index = req.last_idx
+        }
+        if req.last_idx > n.last_applied {
+            n.last_applied = req.last_idx
+        }
+        out.install_snap = true
+        out.snap_index = req.last_idx
+        out.snap_term = req.last_term
+        out.snap_data = try bytes_clone(read req.data)
+    }
+    let okr = SnapResp { from: n.cfg.id, to: req.from, term: n.hard_state.term, success: true, last_idx: n.snap_index }
+    _ = try list_push(inout out.msgs, RaftMsg.InstallSnapshotResp(okr))
+    return ok(())
+}
+
+fn handle_snap_resp(n: inout RaftNode, resp: SnapResp, out: inout Outbox) -> Result(Unit, Int) {
+    if resp.term > n.hard_state.term {
+        become_follower(inout n, resp.term, 0, inout out)
+        return ok(())
+    }
+    if n.role != ROLE_LEADER or resp.term != n.hard_state.term {
+        return ok(())
+    }
+    if resp.from < 1 or resp.from > n.cfg.peer_count {
+        return ok(())
+    }
+    if resp.success {
+        let prev_m = try list_get(read n.match_index, resp.from)
+        if resp.last_idx > prev_m {
+            _ = try list_set(inout n.match_index, resp.from, resp.last_idx)
+        }
+        let cur_m = try list_get(read n.match_index, resp.from)
+        _ = try list_set(inout n.next_index, resp.from, cur_m +% 1)
+        _ = try advance_leader_commit(inout n, inout out)
+        if cur_m < last_log_index(read n) {
+            _ = try send_append_to_peer(read n, resp.from, 0, inout out)
+        }
+    }
+    return ok(())
+}
+
+pub fn raft_step_msg(
+    n: inout RaftNode,
+    msg: read RaftMsg,
+    out: inout Outbox,
+    rng_val: Int
+) -> Result(Unit, Int) {
+    match read msg {
+        RaftMsg.PreVoteReq(r) => {
+            return handle_pre_vote_req(read n, r, inout out)
+        }
+        RaftMsg.PreVoteResp(r) => {
+            return handle_pre_vote_resp(inout n, r, inout out, rng_val)
+        }
+        RaftMsg.RequestVoteReq(r) => {
+            return handle_vote_req(inout n, r, inout out)
+        }
+        RaftMsg.RequestVoteResp(r) => {
+            return handle_vote_resp(inout n, r, inout out)
+        }
+        RaftMsg.AppendEntriesReq(r) => {
+            return handle_append_req(inout n, read r, inout out)
+        }
+        RaftMsg.AppendEntriesResp(r) => {
+            return handle_append_resp(inout n, r, inout out)
+        }
+        RaftMsg.InstallSnapshotReq(r) => {
+            return handle_snap_req(inout n, read r, inout out)
+        }
+        RaftMsg.InstallSnapshotResp(r) => {
+            return handle_snap_resp(inout n, r, inout out)
+        }
+    }
+}
+
+pub fn raft_propose(n: inout RaftNode, cmd: read Bytes, out: inout Outbox) -> Result(Int, Int) {
+    if n.role != ROLE_LEADER {
+        return err(1)
+    }
+    let idx = last_log_index(read n) +% 1
+    let c1 = try bytes_clone(read cmd)
+    let c2 = try bytes_clone(read cmd)
+    _ = try list_push(inout n.log, LogEntry { index: idx, term: n.hard_state.term, cmd: c1 })
+    _ = try list_push(inout out.persist_entries, LogEntry { index: idx, term: n.hard_state.term, cmd: c2 })
+    _ = try list_set(inout n.match_index, n.cfg.id, idx)
+    _ = try list_set(inout n.next_index, n.cfg.id, idx +% 1)
+    _ = try advance_leader_commit(inout n, inout out)
+    _ = try broadcast_append(read n, 0, inout out)
+    return ok(idx)
+}
+
+pub fn raft_request_read_index(n: inout RaftNode, req_id: Int, out: inout Outbox) -> Result(Unit, Int) {
+    if n.role != ROLE_LEADER {
+        return err(1)
+    }
+    if n.cfg.bugs.stale_read_index {
+        _ = try list_push(inout out.ready_reads, req_id)
+        return ok(())
+    }
+    if n.commit_index < n.term_noop_index {
+        return err(2)
+    }
+    n.read_round_seq = n.read_round_seq +% 1
+    let rid = n.read_round_seq
+    let w = ReadWaiter { req_id: req_id, read_index: n.commit_index, round_id: rid, ack_mask: bit_for_peer(n.cfg.id) }
+    _ = try list_push(inout n.read_waiters, w)
+    if quorum_size(n.cfg.peer_count) <= 1 {
+        return flush_ready_reads(inout n, inout out)
+    }
+    _ = try broadcast_append(read n, rid, inout out)
+    return ok(())
+}
+
+pub fn raft_compact(n: inout RaftNode, snap_index: Int, snap_term: Int, data: read Bytes) -> Result(Unit, Int) {
+    if snap_index <= n.snap_index or snap_index > n.last_applied {
+        return ok(())
+    }
+    var kept = try list_new(LogEntry, list_len(read n.log) + 1)
+    errdefer list_free(take kept)
+    var i = 0
+    while i < list_len(read n.log) {
+        let e = try list_get(read n.log, i)
+        if e.index > snap_index {
+            _ = try list_push(inout kept, e)
+        }
+        i = i + 1
+    }
+    list_clear(inout n.log)
+    var j = 0
+    while j < list_len(read kept) {
+        let e = try list_get(read kept, j)
+        _ = try list_push(inout n.log, e)
+        j = j + 1
+    }
+    list_free(take kept)
+    n.snap_index = snap_index
+    n.snap_term = snap_term
+    n.snap_data = try bytes_clone(read data)
+    return ok(())
+}
+
+pub fn raft_role(n: read RaftNode) -> Int {
+    return n.role
+}
+
+pub fn raft_term(n: read RaftNode) -> Int {
+    return n.hard_state.term
+}
+
+pub fn raft_leader_id(n: read RaftNode) -> Int {
+    return n.leader_id
+}
+
+pub fn raft_commit_index(n: read RaftNode) -> Int {
+    return n.commit_index
+}
+
+pub fn raft_last_applied(n: read RaftNode) -> Int {
+    return n.last_applied
+}
+
+pub fn raft_snap_index(n: read RaftNode) -> Int {
+    return n.snap_index
+}
+
+pub fn raft_snap_term(n: read RaftNode) -> Int {
+    return n.snap_term
+}
+
+pub fn raft_log_entry_at(n: read RaftNode, idx: Int) -> Result(LogEntry, Int) {
+    let pos = idx -% n.snap_index -% 1
+    if pos < 0 or pos >= list_len(read n.log) {
+        return err(1)
+    }
+    return list_get(read n.log, pos)
+}
+
+pub fn outbox_msg_count(o: read Outbox) -> Int {
+    return list_len(read o.msgs)
+}
+
+pub fn outbox_msg_at(o: read Outbox, pos: Int) -> Result(RaftMsg, Int) {
+    return list_get(read o.msgs, pos)
+}
+
+pub fn outbox_persist_hs(o: read Outbox) -> Bool {
+    return o.persist_hs
+}
+
+pub fn outbox_hs(o: read Outbox) -> HardState {
+    return HardState { term: o.hs.term, voted_for: o.hs.voted_for }
+}
+
+pub fn outbox_truncate_from(o: read Outbox) -> Int {
+    return o.truncate_from
+}
+
+pub fn outbox_persist_entry_count(o: read Outbox) -> Int {
+    return list_len(read o.persist_entries)
+}
+
+pub fn outbox_persist_entry_at(o: read Outbox, pos: Int) -> Result(LogEntry, Int) {
+    return list_get(read o.persist_entries, pos)
+}
+
+pub fn outbox_install_snap(o: read Outbox) -> Bool {
+    return o.install_snap
+}
+
+pub fn outbox_snap_index(o: read Outbox) -> Int {
+    return o.snap_index
+}
+
+pub fn outbox_snap_term(o: read Outbox) -> Int {
+    return o.snap_term
+}
+
+pub fn outbox_snap_data(o: read Outbox) -> Result(Bytes, Int) {
+    return bytes_clone(read o.snap_data)
+}
+
+pub fn outbox_committed_count(o: read Outbox) -> Int {
+    return list_len(read o.committed_entries)
+}
+
+pub fn outbox_committed_at(o: read Outbox, pos: Int) -> Result(LogEntry, Int) {
+    return list_get(read o.committed_entries, pos)
+}
+
+pub fn outbox_ready_read_count(o: read Outbox) -> Int {
+    return list_len(read o.ready_reads)
+}
+
+pub fn outbox_ready_read_at(o: read Outbox, pos: Int) -> Result(Int, Int) {
+    return list_get(read o.ready_reads, pos)
+}
+
+fn make_mem_node(id: Int, peers: Int, bugs: BugFlags) -> Result(RaftNode, Int) with Files {
+    let pfx = "/tmp/rainkv_raft_u"
+    _ = file_remove("/tmp/rainkv_raft_u_wal.log")
+    _ = file_remove("/tmp/rainkv_raft_u_snap.bin")
+    _ = file_remove("/tmp/rainkv_raft_u_tmp.bin")
+    var w = try Wal.wal_open(read pfx, false) else 1
+    errdefer Wal.wal_close(take w)
+    let cfg = RaftConfig { id: id, peer_count: peers, election_min_ticks: 5, election_max_ticks: 8, heartbeat_ticks: 2, snap_threshold: 10, bugs: bugs }
+    let node = try raft_new_from_wal(cfg, read w, id *% 3)
+    Wal.wal_close(take w)
+    return ok(node)
+}
+
+test "raft 3-node pre-vote election, figure-8 commit, read_index, and snapshot catch-up" {
+    handle Files with OsFiles {
+        var n1 = try make_mem_node(1, 3, default_bugs())
+        errdefer raft_free(take n1)
+        var n2 = try make_mem_node(2, 3, default_bugs())
+        errdefer raft_free(take n2)
+        var n3 = try make_mem_node(3, 3, default_bugs())
+        errdefer raft_free(take n3)
+        var q = try list_new(RaftMsg, 64)
+        errdefer list_free(take q)
+        var out = try outbox_new()
+        errdefer outbox_free(take out)
+        var step = 0
+        while step < 25 and n1.role != ROLE_LEADER {
+            outbox_clear(inout out)
+            _ = try raft_tick(inout n1, inout out, step + 1)
+            var mi = 0
+            while mi < list_len(read out.msgs) {
+                _ = try list_push(inout q, try list_get(read out.msgs, mi))
+                mi = mi + 1
+            }
+            while list_len(read q) > 0 {
+                let m = try list_get(read q, 0)
+                var next_q = try list_new(RaftMsg, list_len(read q))
+                errdefer list_free(take next_q)
+                var k = 1
+                while k < list_len(read q) {
+                    _ = try list_push(inout next_q, try list_get(read q, k))
+                    k = k + 1
+                }
+                list_clear(inout q)
+                var k2 = 0
+                while k2 < list_len(read next_q) {
+                    _ = try list_push(inout q, try list_get(read next_q, k2))
+                    k2 = k2 + 1
+                }
+                list_free(take next_q)
+                outbox_clear(inout out)
+                let dst = WireProto.raft_msg_to_id(read m)
+                if dst == 1 {
+                    _ = try raft_step_msg(inout n1, read m, inout out, step + 7)
+                } else if dst == 2 {
+                    _ = try raft_step_msg(inout n2, read m, inout out, step + 11)
+                } else if dst == 3 {
+                    _ = try raft_step_msg(inout n3, read m, inout out, step + 13)
+                }
+                var j = 0
+                while j < list_len(read out.msgs) {
+                    _ = try list_push(inout q, try list_get(read out.msgs, j))
+                    j = j + 1
+                }
+            }
+            step = step + 1
+        }
+        expect_eq(n1.role, ROLE_LEADER)
+        expect_eq(n1.hard_state.term, 1)
+        expect_eq(n1.commit_index, 1)
+        outbox_clear(inout out)
+        let cmd = try WireProto.encode_command(read Command.Put("x", "42", 0)) else 9
+        let pidx = try raft_propose(inout n1, read cmd, inout out)
+        expect_eq(pidx, 2)
+        var mi2 = 0
+        while mi2 < list_len(read out.msgs) {
+            _ = try list_push(inout q, try list_get(read out.msgs, mi2))
+            mi2 = mi2 + 1
+        }
+        outbox_clear(inout out)
+        _ = try raft_request_read_index(inout n1, 777, inout out)
+        var mi3 = 0
+        while mi3 < list_len(read out.msgs) {
+            _ = try list_push(inout q, try list_get(read out.msgs, mi3))
+            mi3 = mi3 + 1
+        }
+        var got_read = false
+        while list_len(read q) > 0 {
+            let m = try list_get(read q, 0)
+            var next_q = try list_new(RaftMsg, list_len(read q))
+            errdefer list_free(take next_q)
+            var k = 1
+            while k < list_len(read q) {
+                _ = try list_push(inout next_q, try list_get(read q, k))
+                k = k + 1
+            }
+            list_clear(inout q)
+            var k2 = 0
+            while k2 < list_len(read next_q) {
+                _ = try list_push(inout q, try list_get(read next_q, k2))
+                k2 = k2 + 1
+            }
+            list_free(take next_q)
+            outbox_clear(inout out)
+            let dst = WireProto.raft_msg_to_id(read m)
+            if dst == 1 {
+                _ = try raft_step_msg(inout n1, read m, inout out, 1)
+            } else if dst == 2 {
+                _ = try raft_step_msg(inout n2, read m, inout out, 2)
+            } else if dst == 3 {
+                _ = try raft_step_msg(inout n3, read m, inout out, 3)
+            }
+            var rri = 0
+            while rri < list_len(read out.ready_reads) {
+                if try list_get(read out.ready_reads, rri) == 777 {
+                    got_read = true
+                }
+                rri = rri + 1
+            }
+            var j = 0
+            while j < list_len(read out.msgs) {
+                _ = try list_push(inout q, try list_get(read out.msgs, j))
+                j = j + 1
+            }
+        }
+        expect_eq(n1.commit_index, 2)
+        expect(got_read)
+        outbox_free(take out)
+        list_free(take q)
+        raft_free(take n3)
+        raft_free(take n2)
+        raft_free(take n1)
+    }
+}

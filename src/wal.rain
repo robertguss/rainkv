@@ -414,7 +414,7 @@ pub fn wal_save_snapshot(
     }
     _ = try write_atomic_file(read w.tmp_path, read w.snap_path, read sbuf)
     buf_free(take sbuf)
-    var kept = try list_new(LogEntry, list_len(read w.entries)) else WalError.Oom
+    var kept = try list_new(LogEntry, list_len(read w.entries) + 1) else WalError.Oom
     errdefer list_free(take kept)
     var i = 0
     while i < list_len(read w.entries) {
@@ -437,6 +437,30 @@ pub fn wal_save_snapshot(
     }
     list_free(take kept)
     return ok(())
+}
+
+pub fn wal_hard_state(w: read WalStore) -> HardState {
+    return HardState { term: w.hard_state.term, voted_for: w.hard_state.voted_for }
+}
+
+pub fn wal_snap_index(w: read WalStore) -> Int {
+    return w.snap_index
+}
+
+pub fn wal_snap_term(w: read WalStore) -> Int {
+    return w.snap_term
+}
+
+pub fn wal_snap_data(w: read WalStore) -> Result(Bytes, Int) {
+    return bytes_clone(read w.snap_data)
+}
+
+pub fn wal_entry_count(w: read WalStore) -> Int {
+    return list_len(read w.entries)
+}
+
+pub fn wal_entry_at(w: read WalStore, pos: Int) -> Result(LogEntry, Int) {
+    return list_get(read w.entries, pos)
 }
 
 pub fn wal_close(w: take WalStore) -> Unit {
