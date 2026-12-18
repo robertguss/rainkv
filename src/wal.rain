@@ -1,0 +1,504 @@
+module Wal
+
+import Crc32
+import WireProto
+
+derive(Eq)
+pub enum WalError {
+    Oom,
+    Io(Int),
+    Corrupt
+}
+
+pub linear struct WalStore {
+    wal_path: Bytes,
+    snap_path: Bytes,
+    tmp_path: Bytes,
+    hard_state: HardState,
+    snap_index: Int,
+    snap_term: Int,
+    snap_data: Bytes,
+    entries: List(LogEntry)
+}
+
+fn concat_bytes(a: read Bytes, b: read Bytes) -> Result(Bytes, WalError) {
+    var buf = try buf_new(bytes_len(read a) + bytes_len(read b)) else WalError.Oom
+    errdefer buf_free(take buf)
+    _ = try buf_append_bytes(inout buf, read a) else WalError.Oom
+    _ = try buf_append_bytes(inout buf, read b) else WalError.Oom
+    let out = try WireProto.buf_finish_bytes(read buf) else WalError.Oom
+    buf_free(take buf)
+    return ok(out)
+}
+
+fn append_wal_frame(buf: inout ByteBuf, rec_type: Int, payload: read Bytes) -> Result(Unit, WalError) {
+    let plen = bytes_len(read payload)
+    if rec_type < 0 or rec_type > 65535 or plen < 0 or plen > 67108864 {
+        return err(WalError.Corrupt)
+    }
+    let crc = Crc32.checksum_bytes(read payload) & 0xFFFFFFFF
+    let hdr = WalFrameHdr { magic: WAL_MAGIC, rec_type: rec_type, flags: 0, payload_len: plen, crc32: crc }
+    _ = try wire_append(inout buf, hdr) else WalError.Oom
+    if plen > 0 {
+        _ = try buf_append_bytes(inout buf, read payload) else WalError.Oom
+    }
+    return ok(())
+}
+
+fn encode_hard_state_payload(hs: read HardState) -> Result(Bytes, WalError) {
+    var b = try buf_new(16) else WalError.Oom
+    errdefer buf_free(take b)
+    _ = try WireProto.append_i64(inout b, hs.term) else WalError.Oom
+    _ = try WireProto.append_i64(inout b, hs.voted_for) else WalError.Oom
+    let out = try WireProto.buf_finish_bytes(read b) else WalError.Oom
+    buf_free(take b)
+    return ok(out)
+}
+
+fn encode_entry_payload(e: read LogEntry) -> Result(Bytes, WalError) {
+    var b = try buf_new(24 + bytes_len(read e.cmd)) else WalError.Oom
+    errdefer buf_free(take b)
+    _ = try WireProto.append_i64(inout b, e.index) else WalError.Oom
+    _ = try WireProto.append_i64(inout b, e.term) else WalError.Oom
+    _ = try WireProto.append_len_bytes(inout b, read e.cmd) else WalError.Oom
+    let out = try WireProto.buf_finish_bytes(read b) else WalError.Oom
+    buf_free(take b)
+    return ok(out)
+}
+
+fn encode_truncate_payload(from_idx: Int) -> Result(Bytes, WalError) {
+    var b = try buf_new(8) else WalError.Oom
+    errdefer buf_free(take b)
+    _ = try WireProto.append_i64(inout b, from_idx) else WalError.Oom
+    let out = try WireProto.buf_finish_bytes(read b) else WalError.Oom
+    buf_free(take b)
+    return ok(out)
+}
+
+fn pop_entries_from(entries: inout List(LogEntry), from_idx: Int) -> Unit {
+    while list_len(read entries) > 0 {
+        let last_pos = list_len(read entries) - 1
+        match list_get(read entries, last_pos) {
+            ok(last_e) => {
+                if last_e.index >= from_idx {
+                    _ = list_pop(inout entries)
+                } else {
+                    return ()
+                }
+            }
+            err(_) => {
+                return ()
+            }
+        }
+    }
+}
+
+fn write_atomic_file(tmp_path: read Bytes, dst_path: read Bytes, buf: read ByteBuf) -> Result(Unit, WalError) with Files {
+    match file_write_buf(read tmp_path, read buf) {
+        ok(_) => {
+        }
+        err(code) => {
+            if code == 2 {
+                return err(WalError.Oom)
+            }
+            return err(WalError.Io(code))
+        }
+    }
+    match file_sync(read tmp_path) {
+        ok(_) => {
+        }
+        err(code) => {
+            return err(WalError.Io(code))
+        }
+    }
+    match file_rename(read tmp_path, read dst_path) {
+        ok(_) => {
+        }
+        err(code) => {
+            return err(WalError.Io(code))
+        }
+    }
+    return ok(())
+}
+
+fn rewrite_wal_image(
+    tmp_path: read Bytes,
+    wal_path: read Bytes,
+    hs: read HardState,
+    entries: read List(LogEntry)
+) -> Result(Unit, WalError) with Files {
+    var buf = try buf_new(256) else WalError.Oom
+    errdefer buf_free(take buf)
+    let hsp = try encode_hard_state_payload(read hs)
+    _ = try append_wal_frame(inout buf, WAL_REC_HARD_STATE, read hsp)
+    let cnt = list_len(read entries)
+    var i = 0
+    while i < cnt {
+        let e = try list_get(read entries, i) else WalError.Oom
+        let ep = try encode_entry_payload(read e)
+        _ = try append_wal_frame(inout buf, WAL_REC_ENTRY, read ep)
+        i = i + 1
+    }
+    _ = try write_atomic_file(read tmp_path, read wal_path, read buf)
+    buf_free(take buf)
+    return ok(())
+}
+
+fn replay_one_frame[r](
+    rec_type: Int,
+    psl: Slice(r),
+    snap_index: Int,
+    hs: inout HardState,
+    entries: inout List(LogEntry)
+) -> Result(Bool, WalError) {
+    var poff = 0
+    if rec_type == WAL_REC_HARD_STATE {
+        let t = try WireProto.read_i64(psl, inout poff) else WalError.Corrupt
+        let vf = try WireProto.read_i64(psl, inout poff) else WalError.Corrupt
+        hs = HardState { term: t, voted_for: vf }
+        return ok(true)
+    }
+    if rec_type == WAL_REC_ENTRY {
+        let idx = try WireProto.read_i64(psl, inout poff) else WalError.Corrupt
+        let trm = try WireProto.read_i64(psl, inout poff) else WalError.Corrupt
+        let cmd = try WireProto.read_len_bytes(psl, inout poff) else WalError.Corrupt
+        if idx > snap_index {
+            pop_entries_from(inout entries, idx)
+            _ = try list_push(inout entries, LogEntry { index: idx, term: trm, cmd: cmd }) else WalError.Oom
+        }
+        return ok(true)
+    }
+    if rec_type == WAL_REC_TRUNCATE {
+        let fidx = try WireProto.read_i64(psl, inout poff) else WalError.Corrupt
+        pop_entries_from(inout entries, fidx)
+        return ok(true)
+    }
+    return ok(false)
+}
+
+fn replay_wal_bytes(
+    wraw: read Bytes,
+    snap_index: Int,
+    skip_crc: Bool,
+    hs: inout HardState,
+    entries: inout List(LogEntry)
+) -> Result(Bool, WalError) {
+    let wsl = try bytes_slice(read wraw, 0, bytes_len(read wraw)) else WalError.Corrupt
+    let wlen = slice_len(wsl)
+    var off = 0
+    while off < wlen {
+        if wlen - off < 16 {
+            return ok(true)
+        }
+        let hend = off + 16
+        if off < 0 or off > hend or hend > slice_len(wsl) {
+            return ok(true)
+        }
+        var hdr_ok = true
+        var hdr = WalFrameHdr { magic: 0, rec_type: 0, flags: 0, payload_len: 0, crc32: 0 }
+        match wire_decode(WalFrameHdr, wsl[off .. hend]) {
+            ok(h) => {
+                hdr = h
+            }
+            err(_) => {
+                hdr_ok = false
+            }
+        }
+        if not hdr_ok or hdr.magic != WAL_MAGIC {
+            return ok(true)
+        }
+        let plen = hdr.payload_len
+        if plen < 0 or plen > wlen - hend {
+            return ok(true)
+        }
+        let pend = hend + plen
+        if hend < 0 or hend > pend or pend > slice_len(wsl) {
+            return ok(true)
+        }
+        let psl = wsl[hend .. pend]
+        let calc_crc = Crc32.checksum_slice(psl) & 0xFFFFFFFF
+        if not skip_crc and calc_crc != hdr.crc32 {
+            return ok(true)
+        }
+        match replay_one_frame(hdr.rec_type, psl, snap_index, inout hs, inout entries) {
+            ok(good) => {
+                if not good {
+                    return ok(true)
+                }
+                off = pend
+            }
+            err(e) => {
+                if Eq.eq(read e, read WalError.Oom) {
+                    return err(WalError.Oom)
+                }
+                return ok(true)
+            }
+        }
+    }
+    return ok(false)
+}
+
+pub fn wal_open(prefix: read Bytes, skip_crc: Bool) -> Result(WalStore, WalError) with Files {
+    let wal_path = try concat_bytes(read prefix, "_wal.log")
+    let snap_path = try concat_bytes(read prefix, "_snap.bin")
+    let tmp_path = try concat_bytes(read prefix, "_tmp.bin")
+    var hs = HardState { term: 0, voted_for: 0 }
+    var snap_index = 0
+    var snap_term = 0
+    var snap_data = ""
+    if file_exists(read snap_path) {
+        var sraw = ""
+        match file_read(read snap_path) {
+            ok(b) => {
+                sraw = b
+            }
+            err(code) => {
+                if code == 2 {
+                    return err(WalError.Oom)
+                }
+                return err(WalError.Io(code))
+            }
+        }
+        let ssl = try bytes_slice(read sraw, 0, bytes_len(read sraw)) else WalError.Corrupt
+        let slen = slice_len(ssl)
+        if slen < 32 {
+            return err(WalError.Corrupt)
+        }
+        let shdr = try wire_decode(SnapFileHdr, ssl[0 .. 32]) else WalError.Corrupt
+        if shdr.magic != SNAP_MAGIC or shdr.version != PROTO_VER {
+            return err(WalError.Corrupt)
+        }
+        let plen = shdr.payload_len
+        if plen < 0 or plen > slen - 32 {
+            return err(WalError.Corrupt)
+        }
+        let pend = 32 + plen
+        if pend > slice_len(ssl) {
+            return err(WalError.Corrupt)
+        }
+        let psl = ssl[32 .. pend]
+        if not skip_crc and (Crc32.checksum_slice(psl) & 0xFFFFFFFF) != shdr.crc32 {
+            return err(WalError.Corrupt)
+        }
+        snap_index = shdr.last_index
+        snap_term = shdr.last_term
+        if plen > 0 {
+            snap_data = try bytes_from_slice(psl) else WalError.Oom
+        }
+    }
+    var entries = try list_new(LogEntry, 32) else WalError.Oom
+    errdefer list_free(take entries)
+    var had_torn_tail = false
+    if file_exists(read wal_path) {
+        var wraw = ""
+        match file_read(read wal_path) {
+            ok(b) => {
+                wraw = b
+            }
+            err(code) => {
+                if code == 2 {
+                    return err(WalError.Oom)
+                }
+                return err(WalError.Io(code))
+            }
+        }
+        had_torn_tail = try replay_wal_bytes(read wraw, snap_index, skip_crc, inout hs, inout entries)
+    }
+    if had_torn_tail {
+        _ = try rewrite_wal_image(read tmp_path, read wal_path, read hs, read entries)
+    }
+    return ok(
+        WalStore { wal_path: wal_path, snap_path: snap_path, tmp_path: tmp_path, hard_state: hs, snap_index: snap_index, snap_term: snap_term, snap_data: snap_data, entries: entries }
+    )
+}
+
+pub fn wal_persist_hard_state(w: inout WalStore, hs: read HardState) -> Result(Unit, WalError) with Files {
+    var buf = try buf_new(32) else WalError.Oom
+    errdefer buf_free(take buf)
+    let hsp = try encode_hard_state_payload(read hs)
+    _ = try append_wal_frame(inout buf, WAL_REC_HARD_STATE, read hsp)
+    match file_append_buf(read w.wal_path, read buf) {
+        ok(_) => {
+        }
+        err(code) => {
+            if code == 2 {
+                return err(WalError.Oom)
+            }
+            return err(WalError.Io(code))
+        }
+    }
+    match file_sync(read w.wal_path) {
+        ok(_) => {
+        }
+        err(code) => {
+            return err(WalError.Io(code))
+        }
+    }
+    buf_free(take buf)
+    w.hard_state = HardState { term: hs.term, voted_for: hs.voted_for }
+    return ok(())
+}
+
+pub fn wal_append_entries(
+    w: inout WalStore,
+    new_entries: read List(LogEntry),
+    truncate_from: Int
+) -> Result(Unit, WalError) with Files {
+    let cnt = list_len(read new_entries)
+    if truncate_from <= 0 and cnt == 0 {
+        return ok(())
+    }
+    var buf = try buf_new(256) else WalError.Oom
+    errdefer buf_free(take buf)
+    if truncate_from > 0 {
+        let tp = try encode_truncate_payload(truncate_from)
+        _ = try append_wal_frame(inout buf, WAL_REC_TRUNCATE, read tp)
+    }
+    var i = 0
+    while i < cnt {
+        let e = try list_get(read new_entries, i) else WalError.Oom
+        let ep = try encode_entry_payload(read e)
+        _ = try append_wal_frame(inout buf, WAL_REC_ENTRY, read ep)
+        i = i + 1
+    }
+    match file_append_buf(read w.wal_path, read buf) {
+        ok(_) => {
+        }
+        err(code) => {
+            if code == 2 {
+                return err(WalError.Oom)
+            }
+            return err(WalError.Io(code))
+        }
+    }
+    match file_sync(read w.wal_path) {
+        ok(_) => {
+        }
+        err(code) => {
+            return err(WalError.Io(code))
+        }
+    }
+    buf_free(take buf)
+    if truncate_from > 0 {
+        pop_entries_from(inout w.entries, truncate_from)
+    }
+    var j = 0
+    while j < cnt {
+        let e = try list_get(read new_entries, j) else WalError.Oom
+        if e.index > w.snap_index {
+            pop_entries_from(inout w.entries, e.index)
+            _ = try list_push(inout w.entries, e) else WalError.Oom
+        }
+        j = j + 1
+    }
+    return ok(())
+}
+
+pub fn wal_save_snapshot(
+    w: inout WalStore,
+    snap_index: Int,
+    snap_term: Int,
+    data: read Bytes
+) -> Result(Unit, WalError) with Files {
+    if snap_index < w.snap_index {
+        return ok(())
+    }
+    let plen = bytes_len(read data)
+    let crc = Crc32.checksum_bytes(read data) & 0xFFFFFFFF
+    var sbuf = try buf_new(32 + plen) else WalError.Oom
+    errdefer buf_free(take sbuf)
+    let shdr = SnapFileHdr { magic: SNAP_MAGIC, version: PROTO_VER, flags: 0, last_index: snap_index, last_term: snap_term, payload_len: plen, crc32: crc }
+    _ = try wire_append(inout sbuf, shdr) else WalError.Oom
+    if plen > 0 {
+        _ = try buf_append_bytes(inout sbuf, read data) else WalError.Oom
+    }
+    _ = try write_atomic_file(read w.tmp_path, read w.snap_path, read sbuf)
+    buf_free(take sbuf)
+    var kept = try list_new(LogEntry, list_len(read w.entries)) else WalError.Oom
+    errdefer list_free(take kept)
+    var i = 0
+    while i < list_len(read w.entries) {
+        let e = try list_get(read w.entries, i) else WalError.Oom
+        if e.index > snap_index {
+            _ = try list_push(inout kept, e) else WalError.Oom
+        }
+        i = i + 1
+    }
+    _ = try rewrite_wal_image(read w.tmp_path, read w.wal_path, read w.hard_state, read kept)
+    w.snap_index = snap_index
+    w.snap_term = snap_term
+    w.snap_data = try bytes_clone(read data) else WalError.Oom
+    list_clear(inout w.entries)
+    var k = 0
+    while k < list_len(read kept) {
+        let e = try list_get(read kept, k) else WalError.Oom
+        _ = try list_push(inout w.entries, e) else WalError.Oom
+        k = k + 1
+    }
+    list_free(take kept)
+    return ok(())
+}
+
+pub fn wal_close(w: take WalStore) -> Unit {
+    let WalStore { wal_path: _, snap_path: _, tmp_path: _, hard_state: _, snap_index: _, snap_term: _, snap_data: _, entries: entries } = w
+    list_free(take entries)
+}
+
+test "wal persists hard state, truncates conflicts, discards torn tails, and enforces snapshot dominance" {
+    handle Files with OsFiles {
+        let pfx = "/tmp/rainkv_wal_unit_test"
+        _ = file_remove("/tmp/rainkv_wal_unit_test_wal.log")
+        _ = file_remove("/tmp/rainkv_wal_unit_test_snap.bin")
+        _ = file_remove("/tmp/rainkv_wal_unit_test_tmp.bin")
+        with var w = try wal_open(read pfx, false) else 1 {
+            _ = try wal_persist_hard_state(inout w, read HardState { term: 3, voted_for: 2 }) else 2
+            var batch = try list_new(LogEntry, 4) else 3
+            errdefer list_free(take batch)
+            _ = try list_push(inout batch, LogEntry { index: 1, term: 1, cmd: "a" }) else 4
+            _ = try list_push(inout batch, LogEntry { index: 2, term: 2, cmd: "b" }) else 5
+            _ = try list_push(inout batch, LogEntry { index: 3, term: 3, cmd: "c" }) else 6
+            _ = try wal_append_entries(inout w, read batch, 0) else 7
+            list_free(take batch)
+            var rep = try list_new(LogEntry, 2) else 8
+            errdefer list_free(take rep)
+            _ = try list_push(inout rep, LogEntry { index: 2, term: 3, cmd: "b2" }) else 9
+            _ = try wal_append_entries(inout w, read rep, 2) else 10
+            list_free(take rep)
+            expect_eq(list_len(read w.entries), 2)
+        } close wal_close(take w)
+        var junk = try buf_new(10) else 11
+        errdefer buf_free(take junk)
+        _ = try buf_append_bytes(inout junk, "TORN_TAIL") else 12
+        _ = try file_append_buf("/tmp/rainkv_wal_unit_test_wal.log", read junk) else 13
+        buf_free(take junk)
+        with var w2 = try wal_open(read pfx, false) else 14 {
+            expect_eq(w2.hard_state.term, 3)
+            expect_eq(w2.hard_state.voted_for, 2)
+            expect_eq(list_len(read w2.entries), 2)
+            let e2 = try list_get(read w2.entries, 1) else 15
+            expect_eq(e2.index, 2)
+            expect_eq(e2.term, 3)
+            expect(bytes_eq(read e2.cmd, "b2"))
+            _ = try wal_save_snapshot(inout w2, 2, 3, "SNAP_DATA_V1") else 16
+            expect_eq(w2.snap_index, 2)
+            expect_eq(list_len(read w2.entries), 0)
+            var stale = try list_new(LogEntry, 2) else 17
+            errdefer list_free(take stale)
+            _ = try list_push(inout stale, LogEntry { index: 2, term: 1, cmd: "STALE_OLD" }) else 18
+            _ = try list_push(inout stale, LogEntry { index: 3, term: 3, cmd: "LIVE_3" }) else 19
+            _ = try wal_append_entries(inout w2, read stale, 0) else 20
+            list_free(take stale)
+        } close wal_close(take w2)
+        with var w3 = try wal_open(read pfx, false) else 21 {
+            expect_eq(w3.snap_index, 2)
+            expect(bytes_eq(read w3.snap_data, "SNAP_DATA_V1"))
+            expect_eq(list_len(read w3.entries), 1)
+            let e3 = try list_get(read w3.entries, 0) else 22
+            expect_eq(e3.index, 3)
+            expect(bytes_eq(read e3.cmd, "LIVE_3"))
+        } close wal_close(take w3)
+        _ = file_remove("/tmp/rainkv_wal_unit_test_wal.log")
+        _ = file_remove("/tmp/rainkv_wal_unit_test_snap.bin")
+        _ = file_remove("/tmp/rainkv_wal_unit_test_tmp.bin")
+    }
+}
