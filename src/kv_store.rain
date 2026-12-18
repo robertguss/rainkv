@@ -404,6 +404,10 @@ pub fn kv_revision(s: read Store) -> Int {
     return s.revision
 }
 
+pub fn kv_lease_count(s: read Store) -> Int {
+    return map_len(read s.leases)
+}
+
 pub fn kv_watch_count(s: read Store) -> Int {
     return list_len(read s.watches)
 }

@@ -1,0 +1,1342 @@
+module Node
+
+import std.Json
+import std.Str
+import WireProto
+import Wal
+import KvStore
+import Raft
+import HttpApi
+
+pub struct HostPort {
+    host: Bytes,
+    port: Int
+}
+
+pub struct PeerEndpoint {
+    id: Int,
+    raft_host: Bytes,
+    raft_port: Int,
+    http_host: Bytes,
+    http_port: Int
+}
+
+pub linear struct NodeConfig {
+    id: Int,
+    data_dir: Bytes,
+    raft_host: Bytes,
+    raft_port: Int,
+    http_host: Bytes,
+    http_port: Int,
+    tick_ms: Int,
+    snap_threshold: Int,
+    peers: List(PeerEndpoint)
+}
+
+linear struct PeerOutbox {
+    msgs: List(Bytes),
+    shutdown: Bool
+}
+
+const PW_PUT: Int = 1
+const PW_DEL: Int = 2
+const PW_CAS: Int = 3
+const PW_LEASE_GRANT: Int = 4
+const PW_LEASE_KEEPALIVE: Int = 5
+const PW_LEASE_REVOKE: Int = 6
+
+struct PendingClientWrite {
+    req_id: Int,
+    log_index: Int,
+    log_term: Int,
+    kind: Int,
+    lease_id: Int,
+    ttl_ms: Int
+}
+
+const PR_GET: Int = 1
+const PR_LIST: Int = 2
+
+struct PendingClientRead {
+    req_id: Int,
+    kind: Int,
+    key: Bytes,
+    limit: Int
+}
+
+pub fn node_config_free(cfg: take NodeConfig) -> Unit {
+    let NodeConfig { id: _, data_dir: _, raft_host: _, raft_port: _, http_host: _, http_port: _, tick_ms: _, snap_threshold: _, peers: peers } = cfg
+    list_free(take peers)
+}
+
+pub fn format_host_port(host: read Bytes, port: Int) -> Result(Bytes, Int) {
+    var b = try buf_new(bytes_len(read host) +% 16)
+    errdefer buf_free(take b)
+    _ = try buf_append_bytes(inout b, read host)
+    _ = try buf_push_byte(inout b, ':')
+    _ = try buf_append_int(inout b, port)
+    let out = try WireProto.buf_finish_bytes(read b) else 2
+    buf_free(take b)
+    return ok(out)
+}
+
+pub fn parse_host_port(spec: read Bytes) -> Result(HostPort, Int) {
+    let sl = try bytes_slice(read spec, 0, bytes_len(read spec))
+    let cpos = try Str.rfind_byte(sl, ':') else 1
+    let slen = slice_len(sl)
+    if cpos <= 0 or cpos >= slen or cpos + 1 >= slen or cpos > slice_len(sl) {
+        return err(1)
+    }
+    let h = try bytes_from_slice(sl[0 .. cpos])
+    let pstart = cpos +% 1
+    if pstart < 0 or pstart > slice_len(sl) {
+        return err(1)
+    }
+    let port = try slice_parse_int(sl[pstart .. slice_len(sl)])
+    if port <= 0 or port > 65535 {
+        return err(1)
+    }
+    return ok(HostPort { host: h, port: port })
+}
+
+pub fn parse_peer_spec(spec: read Bytes) -> Result(PeerEndpoint, Int) {
+    let sl = try bytes_slice(read spec, 0, bytes_len(read spec))
+    let eq1 = try Str.find_byte(sl, '=', 0) else 1
+    let slen = slice_len(sl)
+    if eq1 <= 0 or eq1 >= slen or eq1 + 1 >= slen or eq1 > slice_len(sl) {
+        return err(1)
+    }
+    let id = try slice_parse_int(sl[0 .. eq1])
+    if id < 1 or id > 5 {
+        return err(1)
+    }
+    let rstart = eq1 +% 1
+    if rstart < 0 or rstart > slice_len(sl) {
+        return err(1)
+    }
+    match Str.find_byte(sl, '=', rstart) {
+        ok(eq2) => {
+            if eq2 <= rstart or eq2 >= slen or eq2 + 1 >= slen or eq2 > slice_len(sl) {
+                return err(1)
+            }
+            let rb = try bytes_from_slice(sl[rstart .. eq2])
+            let hstart = eq2 +% 1
+            if hstart < 0 or hstart > slice_len(sl) {
+                return err(1)
+            }
+            let hb = try bytes_from_slice(sl[hstart .. slice_len(sl)])
+            let rhp = try parse_host_port(read rb)
+            let hhp = try parse_host_port(read hb)
+            return ok(
+                PeerEndpoint { id: id, raft_host: rhp.host, raft_port: rhp.port, http_host: hhp.host, http_port: hhp.port }
+            )
+        }
+        err(_) => {
+            let rb = try bytes_from_slice(sl[rstart .. slice_len(sl)])
+            let rhp = try parse_host_port(read rb)
+            let hh = try bytes_clone(read rhp.host)
+            var hport = rhp.port +% 1000
+            if hport > 65535 {
+                hport = rhp.port
+            }
+            return ok(
+                PeerEndpoint { id: id, raft_host: rhp.host, raft_port: rhp.port, http_host: hh, http_port: hport }
+            )
+        }
+    }
+}
+
+fn peer_outbox_new() -> Result(PeerOutbox, Int) {
+    var msgs = try list_new(Bytes, 32)
+    errdefer list_free(take msgs)
+    return ok(PeerOutbox { msgs: msgs, shutdown: false })
+}
+
+fn peer_outbox_free(pq: take PeerOutbox) -> Unit {
+    let PeerOutbox { msgs: msgs, shutdown: _ } = pq
+    list_free(take msgs)
+}
+
+fn peer_outbox_push(pq: Cown(PeerOutbox), raw: read Bytes) -> Unit {
+    when (inout pq) {
+        if not pq.shutdown and list_len(read pq.msgs) < 512 {
+            match bytes_clone(read raw) {
+                ok(c) => {
+                    _ = list_push(inout pq.msgs, c)
+                }
+                err(_) => {
+                }
+            }
+        }
+    }
+}
+
+fn peer_outbox_shutdown(pq: Cown(PeerOutbox)) -> Unit {
+    when (inout pq) {
+        pq.shutdown = true
+    }
+}
+
+fn peer_outbox_is_shutdown(pq: Cown(PeerOutbox)) -> Bool {
+    let sd = when (read pq) {
+        yield pq.shutdown
+    }
+    return sd
+}
+
+fn peer_outbox_wait_drain(pq: Cown(PeerOutbox)) -> Result(List(Bytes), Int) {
+    let res = when (inout pq) {
+        if list_len(read pq.msgs) == 0 and not pq.shutdown {
+            retry
+        }
+        let cnt = list_len(read pq.msgs)
+        match list_new(Bytes, cnt +% 2) {
+            ok(out_init) => {
+                var out = out_init
+                var i = 0
+                while i < cnt {
+                    match list_get(read pq.msgs, i) {
+                        ok(b) => {
+                            _ = list_push(inout out, b)
+                        }
+                        err(_) => {
+                        }
+                    }
+                    i = i + 1
+                }
+                list_clear(inout pq.msgs)
+                yield ok(out)
+            }
+            err(e) => {
+                yield err(e)
+            }
+        }
+    }
+    return res
+}
+
+fn send_frame_all(stream: read TcpStream, frame: read Bytes) -> Result(Unit, Int) with Net {
+    let flen = bytes_len(read frame)
+    if flen == 0 {
+        return ok(())
+    }
+    var buf = try buf_new(flen)
+    errdefer buf_free(take buf)
+    _ = try buf_append_bytes(inout buf, read frame)
+    var sent = 0
+    while sent < flen {
+        if sent == 0 {
+            let n = try tcp_send_buf(read stream, read buf)
+            if n <= 0 {
+                buf_free(take buf)
+                return err(1)
+            }
+            sent = sent +% n
+        } else {
+            let rem = flen -% sent
+            var tail = try buf_new(rem)
+            errdefer buf_free(take tail)
+            let sl = try buf_slice(read buf, sent, rem)
+            _ = try buf_append_slice(inout tail, sl)
+            let n = try tcp_send_buf(read stream, read tail)
+            buf_free(take tail)
+            if n <= 0 {
+                buf_free(take buf)
+                return err(1)
+            }
+            sent = sent +% n
+        }
+    }
+    buf_free(take buf)
+    return ok(())
+}
+
+fn send_batch_on_stream(stream: read TcpStream, batch: read List(Bytes)) -> Bool with Net {
+    var i = 0
+    while i < list_len(read batch) {
+        match list_get(read batch, i) {
+            ok(frame) => {
+                match send_frame_all(read stream, read frame) {
+                    ok(_) => {
+                    }
+                    err(_) => {
+                        return false
+                    }
+                }
+            }
+            err(_) => {
+                return false
+            }
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn run_peer_sender(host: read Bytes, port: Int, pq: Cown(PeerOutbox)) -> Unit with Net, Clock {
+    while not peer_outbox_is_shutdown(pq) {
+        match peer_outbox_wait_drain(pq) {
+            ok(first_init) => {
+                var first = first_init
+                if list_len(read first) == 0 {
+                    list_free(take first)
+                    break
+                }
+                match tcp_connect(read host, port) {
+                    ok(stream_init) => {
+                        var stream = stream_init
+                        _ = tcp_set_timeout(read stream, 1500)
+                        var ok_conn = send_batch_on_stream(read stream, read first)
+                        list_free(take first)
+                        while ok_conn and not peer_outbox_is_shutdown(pq) {
+                            match peer_outbox_wait_drain(pq) {
+                                ok(nxt_init) => {
+                                    var nxt = nxt_init
+                                    if list_len(read nxt) == 0 {
+                                        list_free(take nxt)
+                                        ok_conn = false
+                                    } else {
+                                        ok_conn = send_batch_on_stream(read stream, read nxt)
+                                        list_free(take nxt)
+                                    }
+                                }
+                                err(_) => {
+                                    ok_conn = false
+                                }
+                            }
+                        }
+                        tcp_close_stream(take stream)
+                        if not peer_outbox_is_shutdown(pq) {
+                            clock_sleep_ms(30)
+                        }
+                    }
+                    err(_) => {
+                        list_free(take first)
+                        if not peer_outbox_is_shutdown(pq) {
+                            clock_sleep_ms(40)
+                        }
+                    }
+                }
+            }
+            err(_) => {
+                break
+            }
+        }
+    }
+}
+
+fn handle_peer_reader(stream: take TcpStream, mb: Cown(NodeMailbox)) -> Unit with Net {
+    _ = tcp_set_timeout(read stream, 250)
+    match buf_new(8192) {
+        ok(rb_init) => {
+            var rbuf = rb_init
+            var alive = true
+            while alive and not HttpApi.mailbox_is_shutdown(mb) {
+                var made_progress = true
+                while made_progress and alive and buf_len(read rbuf) >= 16 {
+                    made_progress = false
+                    var flen = 0
+                    var bad = false
+                    var frame_b = ""
+                    match buf_slice(read rbuf, 0, buf_len(read rbuf)) {
+                        ok(sl) => {
+                            match WireProto.peek_rpc_frame_len(sl) {
+                                ok(n) => {
+                                    if n > 0 and n <= slice_len(sl) {
+                                        match bytes_from_slice(sl[0 .. n]) {
+                                            ok(fb) => {
+                                                frame_b = fb
+                                                flen = n
+                                            }
+                                            err(_) => {
+                                                bad = true
+                                            }
+                                        }
+                                    }
+                                }
+                                err(pe) => {
+                                    if not Eq.eq(read pe, read ProtoError.Truncated) {
+                                        bad = true
+                                    }
+                                }
+                            }
+                        }
+                        err(_) => {
+                            bad = true
+                        }
+                    }
+                    if bad {
+                        alive = false
+                    } else if flen > 0 {
+                        HttpApi.mailbox_push_rpc(mb, read frame_b)
+                        _ = buf_consume_front(inout rbuf, flen)
+                        made_progress = true
+                    }
+                }
+                if alive {
+                    if buf_len(read rbuf) >= 16777216 {
+                        alive = false
+                    } else {
+                        match tcp_recv_buf(read stream, inout rbuf, 65536) {
+                            ok(n) => {
+                                if n <= 0 {
+                                    alive = false
+                                }
+                            }
+                            err(code) => {
+                                if code != 12 {
+                                    alive = false
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            buf_free(take rbuf)
+        }
+        err(_) => {
+        }
+    }
+    tcp_close_stream(take stream)
+}
+
+fn find_peer_http(peers: read List(PeerEndpoint), peer_id: Int) -> Result(Bytes, Int) {
+    var i = 0
+    while i < list_len(read peers) {
+        let p = try list_get(read peers, i)
+        if p.id == peer_id {
+            return format_host_port(read p.http_host, p.http_port)
+        }
+        i = i + 1
+    }
+    return ok("")
+}
+
+fn find_peer_endpoint(peers: read List(PeerEndpoint), peer_id: Int) -> Result(PeerEndpoint, Int) {
+    var i = 0
+    while i < list_len(read peers) {
+        let p = try list_get(read peers, i)
+        if p.id == peer_id {
+            return ok(p)
+        }
+        i = i + 1
+    }
+    return err(1)
+}
+
+fn role_name(role: Int) -> Bytes {
+    if role == ROLE_LEADER {
+        return "leader"
+    }
+    if role == ROLE_CANDIDATE {
+        return "candidate"
+    }
+    if role == ROLE_PRE_CANDIDATE {
+        return "pre_candidate"
+    }
+    return "follower"
+}
+
+fn encode_json_doc_bytes(doc: read JsonDoc) -> Result(Bytes, Int) {
+    var b = try buf_new(128)
+    errdefer buf_free(take b)
+    _ = try Json.encode(read doc, inout b) else 2
+    let out = try WireProto.buf_finish_bytes(read b) else 2
+    buf_free(take b)
+    return ok(out)
+}
+
+fn build_not_leader_resp(raft: read RaftNode, peers: read List(PeerEndpoint)) -> Result(ClientResp, Int) {
+    let lid = Raft.raft_leader_id(read raft)
+    let lhttp = try find_peer_http(read peers, lid)
+    if lid <= 0 or bytes_len(read lhttp) == 0 {
+        return ok(ClientResp { status: 503, leader_id: 0, leader_http: "", json_body: "{\"error\":\"no_leader\"}" })
+    }
+    var doc = try Json.new_doc() else 2
+    errdefer Json.free_doc(take doc)
+    let e_i = try Json.add_str(inout doc, "not_leader") else 2
+    let id_i = try Json.add_int(inout doc, lid) else 2
+    let l_i = try Json.add_str(inout doc, read lhttp) else 2
+    var ents = try list_new(JsonEntry, 4)
+    errdefer list_free(take ents)
+    _ = try list_push(inout ents, JsonEntry { key: "error", val_idx: e_i })
+    _ = try list_push(inout ents, JsonEntry { key: "leader_id", val_idx: id_i })
+    _ = try list_push(inout ents, JsonEntry { key: "leader", val_idx: l_i })
+    let root = try Json.add_obj(inout doc, read ents) else 2
+    list_free(take ents)
+    _ = try Json.set_root(inout doc, root) else 2
+    let jb = try encode_json_doc_bytes(read doc)
+    Json.free_doc(take doc)
+    return ok(ClientResp { status: 307, leader_id: lid, leader_http: lhttp, json_body: jb })
+}
+
+fn build_status_resp(
+    raft: read RaftNode,
+    kv: read Store,
+    peers: read List(PeerEndpoint)
+) -> Result(ClientResp, Int) {
+    let lid = Raft.raft_leader_id(read raft)
+    let lhttp = try find_peer_http(read peers, lid)
+    let rname = role_name(Raft.raft_role(read raft))
+    var doc = try Json.new_doc() else 2
+    errdefer Json.free_doc(take doc)
+    let id_i = try Json.add_int(inout doc, Raft.raft_id(read raft)) else 2
+    let role_i = try Json.add_str(inout doc, read rname) else 2
+    let term_i = try Json.add_int(inout doc, Raft.raft_term(read raft)) else 2
+    let lid_i = try Json.add_int(inout doc, lid) else 2
+    let lh_i = try Json.add_str(inout doc, read lhttp) else 2
+    let ci_i = try Json.add_int(inout doc, Raft.raft_commit_index(read raft)) else 2
+    let la_i = try Json.add_int(inout doc, KvStore.kv_last_applied(read kv)) else 2
+    let si_i = try Json.add_int(inout doc, Raft.raft_snap_index(read raft)) else 2
+    let rev_i = try Json.add_int(inout doc, KvStore.kv_revision(read kv)) else 2
+    let pc_i = try Json.add_int(inout doc, Raft.raft_peer_count(read raft)) else 2
+    var ents = try list_new(JsonEntry, 12)
+    errdefer list_free(take ents)
+    _ = try list_push(inout ents, JsonEntry { key: "id", val_idx: id_i })
+    _ = try list_push(inout ents, JsonEntry { key: "role", val_idx: role_i })
+    _ = try list_push(inout ents, JsonEntry { key: "term", val_idx: term_i })
+    _ = try list_push(inout ents, JsonEntry { key: "leader_id", val_idx: lid_i })
+    _ = try list_push(inout ents, JsonEntry { key: "leader", val_idx: lh_i })
+    _ = try list_push(inout ents, JsonEntry { key: "commit_index", val_idx: ci_i })
+    _ = try list_push(inout ents, JsonEntry { key: "last_applied", val_idx: la_i })
+    _ = try list_push(inout ents, JsonEntry { key: "snap_index", val_idx: si_i })
+    _ = try list_push(inout ents, JsonEntry { key: "revision", val_idx: rev_i })
+    _ = try list_push(inout ents, JsonEntry { key: "peer_count", val_idx: pc_i })
+    let root = try Json.add_obj(inout doc, read ents) else 2
+    list_free(take ents)
+    _ = try Json.set_root(inout doc, root) else 2
+    let jb = try encode_json_doc_bytes(read doc)
+    Json.free_doc(take doc)
+    return ok(ClientResp { status: 200, leader_id: lid, leader_http: lhttp, json_body: jb })
+}
+
+fn build_write_resp(
+    pw: read PendingClientWrite,
+    ares: read ApplyResult,
+    term: Int
+) -> Result(ClientResp, Int) {
+    if not ares.ok_flag {
+        if pw.kind == PW_LEASE_KEEPALIVE {
+            return ok(ClientResp { status: 404, leader_id: 0, leader_http: "", json_body: "{\"error\":\"lease_not_found\"}" })
+        }
+        return ok(ClientResp { status: 400, leader_id: 0, leader_http: "", json_body: "{\"error\":\"lease_not_found\"}" })
+    }
+    var doc = try Json.new_doc() else 2
+    errdefer Json.free_doc(take doc)
+    var ents = try list_new(JsonEntry, 4)
+    errdefer list_free(take ents)
+    if pw.kind == PW_PUT {
+        let ri = try Json.add_int(inout doc, ares.rev) else 2
+        let ti = try Json.add_int(inout doc, term) else 2
+        _ = try list_push(inout ents, JsonEntry { key: "revision", val_idx: ri })
+        _ = try list_push(inout ents, JsonEntry { key: "term", val_idx: ti })
+    } else if pw.kind == PW_DEL {
+        let di = try Json.add_bool(inout doc, ares.swapped) else 2
+        let ri = try Json.add_int(inout doc, ares.rev) else 2
+        _ = try list_push(inout ents, JsonEntry { key: "deleted", val_idx: di })
+        _ = try list_push(inout ents, JsonEntry { key: "revision", val_idx: ri })
+    } else if pw.kind == PW_CAS {
+        let si = try Json.add_bool(inout doc, ares.swapped) else 2
+        let ri = try Json.add_int(inout doc, ares.rev) else 2
+        _ = try list_push(inout ents, JsonEntry { key: "swapped", val_idx: si })
+        _ = try list_push(inout ents, JsonEntry { key: "revision", val_idx: ri })
+    } else if pw.kind == PW_LEASE_GRANT or pw.kind == PW_LEASE_KEEPALIVE {
+        let li = try Json.add_int(inout doc, pw.lease_id) else 2
+        let tli = try Json.add_int(inout doc, pw.ttl_ms) else 2
+        _ = try list_push(inout ents, JsonEntry { key: "lease_id", val_idx: li })
+        _ = try list_push(inout ents, JsonEntry { key: "ttl_ms", val_idx: tli })
+    } else {
+        let rvi = try Json.add_bool(inout doc, ares.swapped) else 2
+        let li = try Json.add_int(inout doc, pw.lease_id) else 2
+        _ = try list_push(inout ents, JsonEntry { key: "revoked", val_idx: rvi })
+        _ = try list_push(inout ents, JsonEntry { key: "lease_id", val_idx: li })
+    }
+    let root = try Json.add_obj(inout doc, read ents) else 2
+    list_free(take ents)
+    _ = try Json.set_root(inout doc, root) else 2
+    let jb = try encode_json_doc_bytes(read doc)
+    Json.free_doc(take doc)
+    return ok(ClientResp { status: 200, leader_id: 0, leader_http: "", json_body: jb })
+}
+
+fn build_read_resp(pr: read PendingClientRead, kv: read Store) -> Result(ClientResp, Int) {
+    if pr.kind == PR_GET {
+        let gr = try KvStore.kv_get(read kv, read pr.key)
+        if not gr.found {
+            return ok(ClientResp { status: 404, leader_id: 0, leader_http: "", json_body: "{\"error\":\"not_found\"}" })
+        }
+        var doc = try Json.new_doc() else 2
+        errdefer Json.free_doc(take doc)
+        let ki = try Json.add_str(inout doc, read pr.key) else 2
+        let vi = try Json.add_str(inout doc, read gr.val) else 2
+        let ri = try Json.add_int(inout doc, gr.rev) else 2
+        let li = try Json.add_int(inout doc, gr.lease_id) else 2
+        var ents = try list_new(JsonEntry, 4)
+        errdefer list_free(take ents)
+        _ = try list_push(inout ents, JsonEntry { key: "key", val_idx: ki })
+        _ = try list_push(inout ents, JsonEntry { key: "value", val_idx: vi })
+        _ = try list_push(inout ents, JsonEntry { key: "mod_revision", val_idx: ri })
+        _ = try list_push(inout ents, JsonEntry { key: "lease_id", val_idx: li })
+        let root = try Json.add_obj(inout doc, read ents) else 2
+        list_free(take ents)
+        _ = try Json.set_root(inout doc, root) else 2
+        let jb = try encode_json_doc_bytes(read doc)
+        Json.free_doc(take doc)
+        return ok(ClientResp { status: 200, leader_id: 0, leader_http: "", json_body: jb })
+    }
+    var ks = try KvStore.kv_list_prefix(read kv, read pr.key, pr.limit)
+    errdefer list_free(take ks)
+    var doc = try Json.new_doc() else 2
+    errdefer Json.free_doc(take doc)
+    var arr_idxs = try list_new(Int, list_len(read ks) +% 2)
+    errdefer list_free(take arr_idxs)
+    var i = 0
+    while i < list_len(read ks) {
+        let k = try list_get(read ks, i)
+        let ki = try Json.add_str(inout doc, read k) else 2
+        _ = try list_push(inout arr_idxs, ki)
+        i = i + 1
+    }
+    let arr_i = try Json.add_arr(inout doc, read arr_idxs) else 2
+    list_free(take arr_idxs)
+    list_free(take ks)
+    let ri = try Json.add_int(inout doc, KvStore.kv_revision(read kv)) else 2
+    var ents = try list_new(JsonEntry, 2)
+    errdefer list_free(take ents)
+    _ = try list_push(inout ents, JsonEntry { key: "keys", val_idx: arr_i })
+    _ = try list_push(inout ents, JsonEntry { key: "revision", val_idx: ri })
+    let root = try Json.add_obj(inout doc, read ents) else 2
+    list_free(take ents)
+    _ = try Json.set_root(inout doc, root) else 2
+    let jb = try encode_json_doc_bytes(read doc)
+    Json.free_doc(take doc)
+    return ok(ClientResp { status: 200, leader_id: 0, leader_http: "", json_body: jb })
+}
+
+fn route_peer_msg(
+    dst: Int,
+    frame: read Bytes,
+    pq1: Cown(PeerOutbox),
+    pq2: Cown(PeerOutbox),
+    pq3: Cown(PeerOutbox),
+    pq4: Cown(PeerOutbox),
+    pq5: Cown(PeerOutbox)
+) -> Unit {
+    if dst == 1 {
+        peer_outbox_push(pq1, read frame)
+    } else if dst == 2 {
+        peer_outbox_push(pq2, read frame)
+    } else if dst == 3 {
+        peer_outbox_push(pq3, read frame)
+    } else if dst == 4 {
+        peer_outbox_push(pq4, read frame)
+    } else if dst == 5 {
+        peer_outbox_push(pq5, read frame)
+    }
+}
+
+fn sync_watch_hub(kv: read Store, wh: Cown(WatchHub), last_pushed_rev: inout Int) -> Unit {
+    let wcnt = KvStore.kv_watch_count(read kv)
+    var i = 0
+    while i < wcnt {
+        match KvStore.kv_watch_at(read kv, i) {
+            ok(ev) => {
+                if ev.rev > last_pushed_rev {
+                    HttpApi.watch_hub_push(wh, read ev)
+                    last_pushed_rev = ev.rev
+                }
+            }
+            err(_) => {
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn fail_pending_on_stepdown(
+    raft: read RaftNode,
+    peers: read List(PeerEndpoint),
+    mb: Cown(NodeMailbox),
+    pwrites: inout List(PendingClientWrite),
+    preads: inout List(PendingClientRead)
+) -> Unit {
+    if Raft.raft_role(read raft) == ROLE_LEADER {
+        return ()
+    }
+    if list_len(read pwrites) == 0 and list_len(read preads) == 0 {
+        return ()
+    }
+    match build_not_leader_resp(read raft, read peers) {
+        ok(resp) => {
+            var i = 0
+            while i < list_len(read pwrites) {
+                match list_get(read pwrites, i) {
+                    ok(pw) => {
+                        HttpApi.mailbox_respond(mb, pw.req_id, read resp)
+                    }
+                    err(_) => {
+                    }
+                }
+                i = i + 1
+            }
+            list_clear(inout pwrites)
+            var j = 0
+            while j < list_len(read preads) {
+                match list_get(read preads, j) {
+                    ok(pr) => {
+                        HttpApi.mailbox_respond(mb, pr.req_id, read resp)
+                    }
+                    err(_) => {
+                    }
+                }
+                j = j + 1
+            }
+            list_clear(inout preads)
+        }
+        err(_) => {
+        }
+    }
+}
+
+fn resolve_committed_write(
+    idx: Int,
+    term: Int,
+    ares: read ApplyResult,
+    mb: Cown(NodeMailbox),
+    pwrites: inout List(PendingClientWrite)
+) -> Result(Unit, Int) {
+    if list_len(read pwrites) == 0 {
+        return ok(())
+    }
+    var kept = try list_new(PendingClientWrite, list_len(read pwrites) +% 1)
+    errdefer list_free(take kept)
+    var i = 0
+    while i < list_len(read pwrites) {
+        let pw = try list_get(read pwrites, i)
+        if pw.log_index == idx {
+            if pw.log_term == term {
+                let resp = try build_write_resp(read pw, read ares, term)
+                HttpApi.mailbox_respond(mb, pw.req_id, read resp)
+            } else {
+                let fail_r = ClientResp { status: 503, leader_id: 0, leader_http: "", json_body: "{\"error\":\"leadership_lost\"}" }
+                HttpApi.mailbox_respond(mb, pw.req_id, read fail_r)
+            }
+        } else {
+            _ = try list_push(inout kept, pw)
+        }
+        i = i + 1
+    }
+    list_clear(inout pwrites)
+    var j = 0
+    while j < list_len(read kept) {
+        _ = try list_push(inout pwrites, try list_get(read kept, j))
+        j = j + 1
+    }
+    list_free(take kept)
+    return ok(())
+}
+
+fn resolve_ready_read(
+    req_id: Int,
+    kv: read Store,
+    mb: Cown(NodeMailbox),
+    preads: inout List(PendingClientRead)
+) -> Result(Unit, Int) {
+    if list_len(read preads) == 0 {
+        return ok(())
+    }
+    var kept = try list_new(PendingClientRead, list_len(read preads) +% 1)
+    errdefer list_free(take kept)
+    var i = 0
+    while i < list_len(read preads) {
+        let pr = try list_get(read preads, i)
+        if pr.req_id == req_id {
+            let resp = try build_read_resp(read pr, read kv)
+            HttpApi.mailbox_respond(mb, pr.req_id, read resp)
+        } else {
+            _ = try list_push(inout kept, pr)
+        }
+        i = i + 1
+    }
+    list_clear(inout preads)
+    var j = 0
+    while j < list_len(read kept) {
+        _ = try list_push(inout preads, try list_get(read kept, j))
+        j = j + 1
+    }
+    list_free(take kept)
+    return ok(())
+}
+
+fn flush_live_outbox(
+    raft: inout RaftNode,
+    wal: inout WalStore,
+    kv: inout Store,
+    out: read Outbox,
+    snap_threshold: Int,
+    mb: Cown(NodeMailbox),
+    wh: Cown(WatchHub),
+    pq1: Cown(PeerOutbox),
+    pq2: Cown(PeerOutbox),
+    pq3: Cown(PeerOutbox),
+    pq4: Cown(PeerOutbox),
+    pq5: Cown(PeerOutbox),
+    pwrites: inout List(PendingClientWrite),
+    preads: inout List(PendingClientRead),
+    last_watch_rev: inout Int
+) -> Result(Unit, Int) with Files {
+    if Raft.outbox_persist_hs(read out) {
+        let hs = Raft.outbox_hs(read out)
+        _ = try Wal.wal_persist_hard_state(inout wal, read hs) else 1
+    }
+    if Raft.outbox_install_snap(read out) {
+        let sidx = Raft.outbox_snap_index(read out)
+        let sterm = Raft.outbox_snap_term(read out)
+        let sdata = try Raft.outbox_snap_data(read out)
+        _ = try Wal.wal_save_snapshot(inout wal, sidx, sterm, read sdata) else 1
+    }
+    let trunc = Raft.outbox_truncate_from(read out)
+    let pcnt = Raft.outbox_persist_entry_count(read out)
+    if trunc > 0 or pcnt > 0 {
+        var batch = try list_new(LogEntry, pcnt +% 1)
+        errdefer list_free(take batch)
+        var i = 0
+        while i < pcnt {
+            _ = try list_push(inout batch, try Raft.outbox_persist_entry_at(read out, i))
+            i = i + 1
+        }
+        _ = try Wal.wal_append_entries(inout wal, read batch, trunc) else 1
+        list_free(take batch)
+    }
+    let mcnt = Raft.outbox_msg_count(read out)
+    var mi = 0
+    while mi < mcnt {
+        let m = try Raft.outbox_msg_at(read out, mi)
+        let dst = WireProto.raft_msg_to_id(read m)
+        let frame = try WireProto.encode_raft_msg(read m) else 2
+        route_peer_msg(dst, read frame, pq1, pq2, pq3, pq4, pq5)
+        mi = mi + 1
+    }
+    if Raft.outbox_install_snap(read out) {
+        let sidx = Raft.outbox_snap_index(read out)
+        let sterm = Raft.outbox_snap_term(read out)
+        let sdata = try Raft.outbox_snap_data(read out)
+        _ = try KvStore.kv_snapshot_restore(inout kv, read sdata, sidx, sterm)
+    }
+    let ccnt = Raft.outbox_committed_count(read out)
+    var ci = 0
+    while ci < ccnt {
+        let e = try Raft.outbox_committed_at(read out, ci)
+        let ares = try KvStore.kv_apply(inout kv, e.index, e.term, read e.cmd)
+        sync_watch_hub(read kv, wh, inout last_watch_rev)
+        _ = try resolve_committed_write(e.index, e.term, read ares, mb, inout pwrites)
+        ci = ci + 1
+    }
+    let rcnt = Raft.outbox_ready_read_count(read out)
+    var ri = 0
+    while ri < rcnt {
+        let rid = try Raft.outbox_ready_read_at(read out, ri)
+        _ = try resolve_ready_read(rid, read kv, mb, inout preads)
+        ri = ri + 1
+    }
+    if snap_threshold > 0 {
+        let applied = KvStore.kv_last_applied(read kv)
+        let sidx = Raft.raft_snap_index(read raft)
+        if applied -% sidx >= snap_threshold {
+            let sterm = Raft.log_term_at(read raft, applied)
+            if sterm > 0 {
+                let sdata = try KvStore.kv_snapshot_encode(read kv)
+                _ = try Wal.wal_save_snapshot(inout wal, applied, sterm, read sdata) else 1
+                _ = try Raft.raft_compact(inout raft, applied, sterm, read sdata)
+            }
+        }
+    }
+    return ok(())
+}
+
+fn handle_one_client_req(
+    req: read ClientReq,
+    raft: inout RaftNode,
+    kv: read Store,
+    peers: read List(PeerEndpoint),
+    out: inout Outbox,
+    mb: Cown(NodeMailbox),
+    pwrites: inout List(PendingClientWrite),
+    preads: inout List(PendingClientRead),
+    next_lease_id: inout Int
+) -> Result(Unit, Int) with Clock {
+    match read req.op {
+        ClientOp.Status => {
+            let resp = try build_status_resp(read raft, read kv, read peers)
+            HttpApi.mailbox_respond(mb, req.req_id, read resp)
+            return ok(())
+        }
+        _ => {
+        }
+    }
+    if Raft.raft_role(read raft) != ROLE_LEADER {
+        let resp = try build_not_leader_resp(read raft, read peers)
+        HttpApi.mailbox_respond(mb, req.req_id, read resp)
+        return ok(())
+    }
+    let now_ms = clock_wall_ms()
+    match read req.op {
+        ClientOp.Get(k) => {
+            match Raft.raft_request_read_index(inout raft, req.req_id, inout out) {
+                ok(_) => {
+                    _ = try list_push(
+                        inout preads,
+                        PendingClientRead { req_id: req.req_id, kind: PR_GET, key: try bytes_clone(read k), limit: 0 }
+                    )
+                }
+                err(_) => {
+                    let r = ClientResp { status: 503, leader_id: 0, leader_http: "", json_body: "{\"error\":\"leader_initializing\"}" }
+                    HttpApi.mailbox_respond(mb, req.req_id, read r)
+                }
+            }
+        }
+        ClientOp.ListPrefix(pfx, lim) => {
+            match Raft.raft_request_read_index(inout raft, req.req_id, inout out) {
+                ok(_) => {
+                    _ = try list_push(
+                        inout preads,
+                        PendingClientRead { req_id: req.req_id, kind: PR_LIST, key: try bytes_clone(read pfx), limit: lim }
+                    )
+                }
+                err(_) => {
+                    let r = ClientResp { status: 503, leader_id: 0, leader_http: "", json_body: "{\"error\":\"leader_initializing\"}" }
+                    HttpApi.mailbox_respond(mb, req.req_id, read r)
+                }
+            }
+        }
+        ClientOp.Put(k, v, lid) => {
+            let cmd_b = try WireProto.encode_command(read Command.Put(try bytes_clone(read k), try bytes_clone(read v), lid)) else 2
+            let idx = try Raft.raft_propose(inout raft, read cmd_b, inout out)
+            let t = Raft.raft_term(read raft)
+            _ = try list_push(
+                inout pwrites,
+                PendingClientWrite { req_id: req.req_id, log_index: idx, log_term: t, kind: PW_PUT, lease_id: lid, ttl_ms: 0 }
+            )
+        }
+        ClientOp.Del(k) => {
+            let cmd_b = try WireProto.encode_command(read Command.Del(try bytes_clone(read k))) else 2
+            let idx = try Raft.raft_propose(inout raft, read cmd_b, inout out)
+            let t = Raft.raft_term(read raft)
+            _ = try list_push(
+                inout pwrites,
+                PendingClientWrite { req_id: req.req_id, log_index: idx, log_term: t, kind: PW_DEL, lease_id: 0, ttl_ms: 0 }
+            )
+        }
+        ClientOp.Cas(c) => {
+            let cc = CasCmd { key: try bytes_clone(read c.key), exp_rev: c.exp_rev, exp_val: try bytes_clone(read c.exp_val), new_val: try bytes_clone(read c.new_val), lease_id: c.lease_id }
+            let cmd_b = try WireProto.encode_command(read Command.Cas(cc)) else 2
+            let idx = try Raft.raft_propose(inout raft, read cmd_b, inout out)
+            let t = Raft.raft_term(read raft)
+            _ = try list_push(
+                inout pwrites,
+                PendingClientWrite { req_id: req.req_id, log_index: idx, log_term: t, kind: PW_CAS, lease_id: c.lease_id, ttl_ms: 0 }
+            )
+        }
+        ClientOp.LeaseGrant(ttl) => {
+            let lid = next_lease_id
+            next_lease_id = next_lease_id +% 1
+            let exp_ms = now_ms +% ttl
+            let cmd_b = try WireProto.encode_command(read Command.LeaseGrant(lid, exp_ms)) else 2
+            let idx = try Raft.raft_propose(inout raft, read cmd_b, inout out)
+            let t = Raft.raft_term(read raft)
+            _ = try list_push(
+                inout pwrites,
+                PendingClientWrite { req_id: req.req_id, log_index: idx, log_term: t, kind: PW_LEASE_GRANT, lease_id: lid, ttl_ms: ttl }
+            )
+        }
+        ClientOp.LeaseKeepAlive(lid, ttl) => {
+            let exp_ms = now_ms +% ttl
+            let cmd_b = try WireProto.encode_command(read Command.LeaseKeepAlive(lid, exp_ms)) else 2
+            let idx = try Raft.raft_propose(inout raft, read cmd_b, inout out)
+            let t = Raft.raft_term(read raft)
+            _ = try list_push(
+                inout pwrites,
+                PendingClientWrite { req_id: req.req_id, log_index: idx, log_term: t, kind: PW_LEASE_KEEPALIVE, lease_id: lid, ttl_ms: ttl }
+            )
+        }
+        ClientOp.LeaseRevoke(lid) => {
+            let cmd_b = try WireProto.encode_command(read Command.LeaseRevoke(lid)) else 2
+            let idx = try Raft.raft_propose(inout raft, read cmd_b, inout out)
+            let t = Raft.raft_term(read raft)
+            _ = try list_push(
+                inout pwrites,
+                PendingClientWrite { req_id: req.req_id, log_index: idx, log_term: t, kind: PW_LEASE_REVOKE, lease_id: lid, ttl_ms: 0 }
+            )
+        }
+        ClientOp.Status => {
+        }
+    }
+    return ok(())
+}
+
+fn run_raft_core(
+    wal_prefix: read Bytes,
+    rcfg: RaftConfig,
+    peers: read List(PeerEndpoint),
+    mb: Cown(NodeMailbox),
+    wh: Cown(WatchHub),
+    pq1: Cown(PeerOutbox),
+    pq2: Cown(PeerOutbox),
+    pq3: Cown(PeerOutbox),
+    pq4: Cown(PeerOutbox),
+    pq5: Cown(PeerOutbox)
+) -> Result(Unit, Int) with Files, Clock, Entropy {
+    var wal = try Wal.wal_open(read wal_prefix, false) else 1
+    errdefer Wal.wal_close(take wal)
+    var raft = try Raft.raft_new_from_wal(rcfg, read wal, entropy_u64())
+    errdefer Raft.raft_free(take raft)
+    var kv = try KvStore.kv_new()
+    errdefer KvStore.kv_free(take kv)
+    let sdata = try Wal.wal_snap_data(read wal)
+    let sidx = Wal.wal_snap_index(read wal)
+    let sterm = Wal.wal_snap_term(read wal)
+    _ = try KvStore.kv_snapshot_restore(inout kv, read sdata, sidx, sterm)
+    var out = try Raft.outbox_new()
+    errdefer Raft.outbox_free(take out)
+    var pwrites = try list_new(PendingClientWrite, 32)
+    errdefer list_free(take pwrites)
+    var preads = try list_new(PendingClientRead, 32)
+    errdefer list_free(take preads)
+    var next_lease_id = (rcfg.id *% 1000000) +% (clock_wall_ms() & 0x7FFFF) +% 1
+    var last_watch_rev = KvStore.kv_revision(read kv)
+    var lease_tick_acc = 0
+    var running = true
+    while running {
+        var batch = try HttpApi.mailbox_wait_drain(mb)
+        errdefer HttpApi.drained_batch_free(take batch)
+        if HttpApi.drained_shutdown(read batch) {
+            running = false
+        } else {
+            let rcnt = HttpApi.drained_rpc_count(read batch)
+            var ri = 0
+            while ri < rcnt {
+                let raw = try HttpApi.drained_rpc_at(read batch, ri)
+                match WireProto.decode_raft_msg(read raw) {
+                    ok(msg) => {
+                        Raft.outbox_clear(inout out)
+                        _ = try Raft.raft_step_msg(inout raft, read msg, inout out, entropy_u64())
+                        _ = try flush_live_outbox(
+                            inout raft,
+                            inout wal,
+                            inout kv,
+                            read out,
+                            rcfg.snap_threshold,
+                            mb,
+                            wh,
+                            pq1,
+                            pq2,
+                            pq3,
+                            pq4,
+                            pq5,
+                            inout pwrites,
+                            inout preads,
+                            inout last_watch_rev
+                        )
+                    }
+                    err(_) => {
+                    }
+                }
+                ri = ri + 1
+            }
+            let ticks = HttpApi.drained_ticks(read batch)
+            var ti = 0
+            while ti < ticks {
+                Raft.outbox_clear(inout out)
+                _ = try Raft.raft_tick(inout raft, inout out, entropy_u64())
+                _ = try flush_live_outbox(
+                    inout raft,
+                    inout wal,
+                    inout kv,
+                    read out,
+                    rcfg.snap_threshold,
+                    mb,
+                    wh,
+                    pq1,
+                    pq2,
+                    pq3,
+                    pq4,
+                    pq5,
+                    inout pwrites,
+                    inout preads,
+                    inout last_watch_rev
+                )
+                lease_tick_acc = lease_tick_acc +% 1
+                if lease_tick_acc >= 8 {
+                    lease_tick_acc = 0
+                    if Raft.raft_role(read raft) == ROLE_LEADER and KvStore.kv_lease_count(read kv) > 0 {
+                        Raft.outbox_clear(inout out)
+                        let exp_cmd = try WireProto.encode_command(read Command.LeaseExpire(clock_wall_ms())) else 2
+                        match Raft.raft_propose(inout raft, read exp_cmd, inout out) {
+                            ok(_) => {
+                                _ = try flush_live_outbox(
+                                    inout raft,
+                                    inout wal,
+                                    inout kv,
+                                    read out,
+                                    rcfg.snap_threshold,
+                                    mb,
+                                    wh,
+                                    pq1,
+                                    pq2,
+                                    pq3,
+                                    pq4,
+                                    pq5,
+                                    inout pwrites,
+                                    inout preads,
+                                    inout last_watch_rev
+                                )
+                            }
+                            err(_) => {
+                            }
+                        }
+                    }
+                }
+                ti = ti + 1
+            }
+            let qcnt = HttpApi.drained_req_count(read batch)
+            var qi = 0
+            while qi < qcnt {
+                let req = try HttpApi.drained_req_at(read batch, qi)
+                Raft.outbox_clear(inout out)
+                _ = try handle_one_client_req(
+                    read req,
+                    inout raft,
+                    read kv,
+                    read peers,
+                    inout out,
+                    mb,
+                    inout pwrites,
+                    inout preads,
+                    inout next_lease_id
+                )
+                _ = try flush_live_outbox(
+                    inout raft,
+                    inout wal,
+                    inout kv,
+                    read out,
+                    rcfg.snap_threshold,
+                    mb,
+                    wh,
+                    pq1,
+                    pq2,
+                    pq3,
+                    pq4,
+                    pq5,
+                    inout pwrites,
+                    inout preads,
+                    inout last_watch_rev
+                )
+                qi = qi + 1
+            }
+            fail_pending_on_stepdown(read raft, read peers, mb, inout pwrites, inout preads)
+        }
+        HttpApi.drained_batch_free(take batch)
+    }
+    list_free(take preads)
+    list_free(take pwrites)
+    Raft.outbox_free(take out)
+    KvStore.kv_free(take kv)
+    Raft.raft_free(take raft)
+    Wal.wal_close(take wal)
+    return ok(())
+}
+
+fn peer_host_or_empty(peers: read List(PeerEndpoint), peer_id: Int) -> Bytes {
+    match find_peer_endpoint(read peers, peer_id) {
+        ok(p) => {
+            return p.raft_host
+        }
+        err(_) => {
+            return ""
+        }
+    }
+}
+
+fn peer_port_or_zero(peers: read List(PeerEndpoint), peer_id: Int) -> Int {
+    match find_peer_endpoint(read peers, peer_id) {
+        ok(p) => {
+            return p.raft_port
+        }
+        err(_) => {
+            return 0
+        }
+    }
+}
+
+fn build_wal_prefix(data_dir: read Bytes) -> Result(Bytes, Int) {
+    var b = try buf_new(bytes_len(read data_dir) +% 16)
+    errdefer buf_free(take b)
+    _ = try buf_append_bytes(inout b, read data_dir)
+    _ = try buf_append_bytes(inout b, "/raft")
+    let out = try WireProto.buf_finish_bytes(read b) else 2
+    buf_free(take b)
+    return ok(out)
+}
+
+pub fn run_node(cfg: take NodeConfig) -> Result(Unit, Int) with Net, Files, Clock, Entropy, Signal, Stdio {
+    let NodeConfig { id: my_id, data_dir: data_dir, raft_host: raft_host, raft_port: raft_port, http_host: http_host, http_port: http_port, tick_ms: tick_ms, snap_threshold: snap_threshold, peers: peers_init } = cfg
+    var peers = peers_init
+    errdefer list_free(take peers)
+    _ = dir_create(read data_dir)
+    let wal_prefix = try build_wal_prefix(read data_dir)
+    let peer_count = list_len(read peers)
+    let rcfg = RaftConfig { id: my_id, peer_count: peer_count, election_min_ticks: 6, election_max_ticks: 11, heartbeat_ticks: 2, snap_threshold: snap_threshold, bugs: Raft.default_bugs() }
+    var peer_ln = try tcp_listen_addr(read raft_host, raft_port)
+    errdefer tcp_close_listener(take peer_ln)
+    var http_ln = try tcp_listen_addr(read http_host, http_port)
+    errdefer tcp_close_listener(take http_ln)
+    _ = signal_listen(2)
+    _ = signal_listen(15)
+    let p1_h = peer_host_or_empty(read peers, 1)
+    let p1_p = peer_port_or_zero(read peers, 1)
+    let p2_h = peer_host_or_empty(read peers, 2)
+    let p2_p = peer_port_or_zero(read peers, 2)
+    let p3_h = peer_host_or_empty(read peers, 3)
+    let p3_p = peer_port_or_zero(read peers, 3)
+    let p4_h = peer_host_or_empty(read peers, 4)
+    let p4_p = peer_port_or_zero(read peers, 4)
+    let p5_h = peer_host_or_empty(read peers, 5)
+    let p5_p = peer_port_or_zero(read peers, 5)
+    with cown mb = try HttpApi.mailbox_new() {
+        with cown wh = try HttpApi.watch_hub_new() {
+            with cown pq1 = try peer_outbox_new() {
+                with cown pq2 = try peer_outbox_new() {
+                    with cown pq3 = try peer_outbox_new() {
+                        with cown pq4 = try peer_outbox_new() {
+                            with cown pq5 = try peer_outbox_new() {
+                                scope {
+                                    spawn [mb, wh, pq1, pq2, pq3, pq4, pq5] {
+                                        var waiting = true
+                                        while waiting and not HttpApi.mailbox_is_shutdown(mb) {
+                                            match signal_wait(100) {
+                                                ok(sig) => {
+                                                    if sig == 2 or sig == 15 {
+                                                        waiting = false
+                                                    }
+                                                }
+                                                err(_) => {
+                                                }
+                                            }
+                                        }
+                                        HttpApi.mailbox_shutdown(mb)
+                                        HttpApi.watch_hub_shutdown(wh)
+                                        peer_outbox_shutdown(pq1)
+                                        peer_outbox_shutdown(pq2)
+                                        peer_outbox_shutdown(pq3)
+                                        peer_outbox_shutdown(pq4)
+                                        peer_outbox_shutdown(pq5)
+                                    }
+                                    spawn [mb, tick_ms] {
+                                        var step_ms = tick_ms
+                                        if step_ms < 10 {
+                                            step_ms = 50
+                                        }
+                                        var alive = true
+                                        while alive {
+                                            clock_sleep_ms(step_ms)
+                                            alive = HttpApi.mailbox_add_tick(mb)
+                                        }
+                                    }
+                                    spawn [wal_prefix, rcfg, take peers, mb, wh, pq1, pq2, pq3, pq4, pq5] {
+                                        _ = run_raft_core(read wal_prefix, rcfg, read peers, mb, wh, pq1, pq2, pq3, pq4, pq5)
+                                        list_free(take peers)
+                                        HttpApi.mailbox_shutdown(mb)
+                                        HttpApi.watch_hub_shutdown(wh)
+                                        peer_outbox_shutdown(pq1)
+                                        peer_outbox_shutdown(pq2)
+                                        peer_outbox_shutdown(pq3)
+                                        peer_outbox_shutdown(pq4)
+                                        peer_outbox_shutdown(pq5)
+                                    }
+                                    if my_id != 1 and p1_p > 0 {
+                                        spawn [p1_h, p1_p, pq1] {
+                                            run_peer_sender(read p1_h, p1_p, pq1)
+                                        }
+                                    }
+                                    if my_id != 2 and p2_p > 0 {
+                                        spawn [p2_h, p2_p, pq2] {
+                                            run_peer_sender(read p2_h, p2_p, pq2)
+                                        }
+                                    }
+                                    if my_id != 3 and p3_p > 0 {
+                                        spawn [p3_h, p3_p, pq3] {
+                                            run_peer_sender(read p3_h, p3_p, pq3)
+                                        }
+                                    }
+                                    if my_id != 4 and p4_p > 0 {
+                                        spawn [p4_h, p4_p, pq4] {
+                                            run_peer_sender(read p4_h, p4_p, pq4)
+                                        }
+                                    }
+                                    if my_id != 5 and p5_p > 0 {
+                                        spawn [p5_h, p5_p, pq5] {
+                                            run_peer_sender(read p5_h, p5_p, pq5)
+                                        }
+                                    }
+                                    spawn [take peer_ln, mb] {
+                                        scope {
+                                            while not HttpApi.mailbox_is_shutdown(mb) {
+                                                match tcp_accept_for(read peer_ln, 100) {
+                                                    ok(conn) => {
+                                                        spawn [take conn, mb] {
+                                                            handle_peer_reader(take conn, mb)
+                                                        }
+                                                    }
+                                                    err(_) => {
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        tcp_close_listener(take peer_ln)
+                                    }
+                                    spawn [take http_ln, mb, wh] {
+                                        scope {
+                                            while not HttpApi.mailbox_is_shutdown(mb) {
+                                                match tcp_accept_for(read http_ln, 100) {
+                                                    ok(conn) => {
+                                                        spawn [take conn, mb, wh] {
+                                                            HttpApi.handle_http_conn(take conn, mb, wh)
+                                                        }
+                                                    }
+                                                    err(_) => {
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        tcp_close_listener(take http_ln)
+                                    }
+                                }
+                            } close peer_outbox_free(take pq5)
+                        } close peer_outbox_free(take pq4)
+                    } close peer_outbox_free(take pq3)
+                } close peer_outbox_free(take pq2)
+            } close peer_outbox_free(take pq1)
+        } close HttpApi.watch_hub_free(take wh)
+    } close HttpApi.mailbox_free(take mb)
+    return ok(())
+}
+
+test "node parses peer specs, host ports, and outbox queue round-trips" {
+    let p1 = try parse_peer_spec("1=127.0.0.1:7001")
+    expect_eq(p1.id, 1)
+    expect(bytes_eq(read p1.raft_host, "127.0.0.1"))
+    expect_eq(p1.raft_port, 7001)
+    expect_eq(p1.http_port, 8001)
+    let p2 = try parse_peer_spec("2=127.0.0.1:17002=127.0.0.1:18002")
+    expect_eq(p2.id, 2)
+    expect_eq(p2.raft_port, 17002)
+    expect_eq(p2.http_port, 18002)
+    with cown pq = try peer_outbox_new() {
+        peer_outbox_push(pq, "abc")
+        with var batch = try peer_outbox_wait_drain(pq) {
+            expect_eq(list_len(read batch), 1)
+        } close list_free(take batch)
+        peer_outbox_shutdown(pq)
+        expect(peer_outbox_is_shutdown(pq))
+    } close peer_outbox_free(take pq)
+}
