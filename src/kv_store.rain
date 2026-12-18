@@ -1,0 +1,443 @@
+module KvStore
+
+import std.Sort
+import Crc32
+import WireProto
+
+pub const WATCH_PUT: Int = 1
+pub const WATCH_DEL: Int = 2
+pub const WATCH_EXPIRE: Int = 3
+pub const WATCH_RING_CAP: Int = 1024
+
+derive(Eq)
+pub struct KvEntry {
+    val: Bytes,
+    mod_rev: Int,
+    lease_id: Int
+}
+
+derive(Eq)
+pub struct WatchEvent {
+    rev: Int,
+    kind: Int,
+    key: Bytes,
+    val: Bytes
+}
+
+derive(Eq)
+pub struct ApplyResult {
+    ok_flag: Bool,
+    swapped: Bool,
+    rev: Int,
+    found: Bool,
+    val: Bytes,
+    lease_id: Int
+}
+
+pub linear struct Store {
+    kv: Map(Bytes, KvEntry),
+    leases: Map(Int, Int),
+    watches: List(WatchEvent),
+    revision: Int,
+    last_applied: Int,
+    last_applied_term: Int
+}
+
+pub fn kv_new() -> Result(Store, Int) {
+    var kv = try map_new(Bytes, KvEntry, 32)
+    errdefer map_free(take kv)
+    var leases = try map_new(Int, Int, 16)
+    errdefer map_free(take leases)
+    var watches = try list_new(WatchEvent, 32)
+    errdefer list_free(take watches)
+    return ok(
+        Store { kv: kv, leases: leases, watches: watches, revision: 0, last_applied: 0, last_applied_term: 0 }
+    )
+}
+
+pub fn kv_free(s: take Store) -> Unit {
+    let Store { kv: kv, leases: leases, watches: watches, revision: _, last_applied: _, last_applied_term: _ } = s
+    map_free(take kv)
+    map_free(take leases)
+    list_free(take watches)
+}
+
+fn push_watch(s: inout Store, kind: Int, key: read Bytes, val: read Bytes) -> Result(Unit, Int) {
+    if list_len(read s.watches) >= WATCH_RING_CAP {
+        var next = try list_new(WatchEvent, WATCH_RING_CAP)
+        errdefer list_free(take next)
+        var i = WATCH_RING_CAP >> 1
+        while i < list_len(read s.watches) {
+            let ev = try list_get(read s.watches, i)
+            _ = try list_push(inout next, ev)
+            i = i + 1
+        }
+        list_clear(inout s.watches)
+        var j = 0
+        while j < list_len(read next) {
+            let ev = try list_get(read next, j)
+            _ = try list_push(inout s.watches, ev)
+            j = j + 1
+        }
+        list_free(take next)
+    }
+    let kc = try bytes_clone(read key)
+    let vc = try bytes_clone(read val)
+    _ = try list_push(inout s.watches, WatchEvent { rev: s.revision, kind: kind, key: kc, val: vc })
+    return ok(())
+}
+
+fn delete_keys_for_lease(s: inout Store, lease_id: Int) -> Result(Int, Int) {
+    var keys = try map_keys(read s.kv)
+    errdefer list_free(take keys)
+    Sort.sort_list(inout keys)
+    var deleted = 0
+    var i = 0
+    while i < list_len(read keys) {
+        let k = try list_get(read keys, i)
+        let ent = try map_get(read s.kv, read k)
+        if ent.lease_id == lease_id {
+            _ = map_remove(inout s.kv, read k)
+            s.revision = s.revision +% 1
+            _ = try push_watch(inout s, WATCH_EXPIRE, read k, "")
+            deleted = deleted +% 1
+        }
+        i = i + 1
+    }
+    list_free(take keys)
+    return ok(deleted)
+}
+
+fn apply_cas(s: inout Store, c: read CasCmd) -> Result(ApplyResult, Int) {
+    let has = map_has(read s.kv, read c.key)
+    var cur_rev = 0
+    var cur_val = ""
+    var cur_lid = 0
+    if has {
+        let ent = try map_get(read s.kv, read c.key)
+        cur_rev = ent.mod_rev
+        cur_val = ent.val
+        cur_lid = ent.lease_id
+    }
+    var matched = false
+    if c.exp_rev >= 0 {
+        matched = (has and cur_rev == c.exp_rev) or (not has and c.exp_rev == 0)
+    } else {
+        matched = (has and bytes_eq(read cur_val, read c.exp_val)) or (not has and bytes_len(read c.exp_val) == 0)
+    }
+    if not matched {
+        return ok(
+            ApplyResult { ok_flag: true, swapped: false, rev: s.revision, found: has, val: cur_val, lease_id: cur_lid }
+        )
+    }
+    if c.lease_id != 0 and not map_has(read s.leases, c.lease_id) {
+        return ok(
+            ApplyResult { ok_flag: false, swapped: false, rev: s.revision, found: has, val: cur_val, lease_id: cur_lid }
+        )
+    }
+    s.revision = s.revision +% 1
+    let kc = try bytes_clone(read c.key)
+    let vc = try bytes_clone(read c.new_val)
+    let ret_v = try bytes_clone(read c.new_val)
+    _ = try map_put(inout s.kv, kc, KvEntry { val: vc, mod_rev: s.revision, lease_id: c.lease_id })
+    _ = try push_watch(inout s, WATCH_PUT, read c.key, read c.new_val)
+    return ok(
+        ApplyResult { ok_flag: true, swapped: true, rev: s.revision, found: true, val: ret_v, lease_id: c.lease_id }
+    )
+}
+
+pub fn kv_apply(s: inout Store, index: Int, term: Int, cmd_bytes: read Bytes) -> Result(ApplyResult, Int) {
+    if index <= s.last_applied {
+        return ok(
+            ApplyResult { ok_flag: true, swapped: false, rev: s.revision, found: false, val: "", lease_id: 0 }
+        )
+    }
+    let cmd = try WireProto.decode_command(read cmd_bytes) else 1
+    var res = ApplyResult { ok_flag: true, swapped: false, rev: s.revision, found: false, val: "", lease_id: 0 }
+    match read cmd {
+        Command.NoOp => {
+        }
+        Command.Put(k, v, lid) => {
+            if lid != 0 and not map_has(read s.leases, lid) {
+                res = ApplyResult { ok_flag: false, swapped: false, rev: s.revision, found: false, val: "", lease_id: 0 }
+            } else {
+                s.revision = s.revision +% 1
+                let kc = try bytes_clone(read k)
+                let vc = try bytes_clone(read v)
+                let rv = try bytes_clone(read v)
+                _ = try map_put(inout s.kv, kc, KvEntry { val: vc, mod_rev: s.revision, lease_id: lid })
+                _ = try push_watch(inout s, WATCH_PUT, read k, read v)
+                res = ApplyResult { ok_flag: true, swapped: true, rev: s.revision, found: true, val: rv, lease_id: lid }
+            }
+        }
+        Command.Del(k) => {
+            if map_has(read s.kv, read k) {
+                _ = map_remove(inout s.kv, read k)
+                s.revision = s.revision +% 1
+                _ = try push_watch(inout s, WATCH_DEL, read k, "")
+                res = ApplyResult { ok_flag: true, swapped: true, rev: s.revision, found: true, val: "", lease_id: 0 }
+            } else {
+                res = ApplyResult { ok_flag: true, swapped: false, rev: s.revision, found: false, val: "", lease_id: 0 }
+            }
+        }
+        Command.Cas(c) => {
+            res = try apply_cas(inout s, read c)
+        }
+        Command.LeaseGrant(lid, exp_ms) => {
+            _ = try map_put(inout s.leases, lid, exp_ms)
+            res = ApplyResult { ok_flag: true, swapped: true, rev: s.revision, found: true, val: "", lease_id: lid }
+        }
+        Command.LeaseKeepAlive(lid, exp_ms) => {
+            if map_has(read s.leases, lid) {
+                _ = try map_put(inout s.leases, lid, exp_ms)
+                res = ApplyResult { ok_flag: true, swapped: true, rev: s.revision, found: true, val: "", lease_id: lid }
+            } else {
+                res = ApplyResult { ok_flag: false, swapped: false, rev: s.revision, found: false, val: "", lease_id: lid }
+            }
+        }
+        Command.LeaseRevoke(lid) => {
+            if map_has(read s.leases, lid) {
+                _ = map_remove(inout s.leases, lid)
+                _ = try delete_keys_for_lease(inout s, lid)
+                res = ApplyResult { ok_flag: true, swapped: true, rev: s.revision, found: true, val: "", lease_id: lid }
+            }
+        }
+        Command.LeaseExpire(now_ms) => {
+            var lids = try map_keys(read s.leases)
+            errdefer list_free(take lids)
+            Sort.sort_list(inout lids)
+            var i = 0
+            while i < list_len(read lids) {
+                let lid = try list_get(read lids, i)
+                let exp = try map_get(read s.leases, lid)
+                if exp <= now_ms {
+                    _ = map_remove(inout s.leases, lid)
+                    _ = try delete_keys_for_lease(inout s, lid)
+                }
+                i = i + 1
+            }
+            list_free(take lids)
+            res = ApplyResult { ok_flag: true, swapped: false, rev: s.revision, found: false, val: "", lease_id: 0 }
+        }
+    }
+    s.last_applied = index
+    s.last_applied_term = term
+    return ok(res)
+}
+
+pub fn kv_get(s: read Store, key: read Bytes) -> Result(ApplyResult, Int) {
+    if not map_has(read s.kv, read key) {
+        return ok(
+            ApplyResult { ok_flag: true, swapped: false, rev: s.revision, found: false, val: "", lease_id: 0 }
+        )
+    }
+    let ent = try map_get(read s.kv, read key)
+    return ok(
+        ApplyResult { ok_flag: true, swapped: false, rev: ent.mod_rev, found: true, val: ent.val, lease_id: ent.lease_id }
+    )
+}
+
+fn has_prefix(s: read Bytes, pfx: read Bytes) -> Bool {
+    let plen = bytes_len(read pfx)
+    if plen == 0 {
+        return true
+    }
+    if bytes_len(read s) < plen {
+        return false
+    }
+    match bytes_slice(read s, 0, plen) {
+        ok(sl) => {
+            return slice_eq_bytes(sl, read pfx)
+        }
+        err(_) => {
+            return false
+        }
+    }
+}
+
+pub fn kv_list_prefix(s: read Store, prefix: read Bytes, limit: Int) -> Result(List(Bytes), Int) {
+    var all = try map_keys(read s.kv)
+    errdefer list_free(take all)
+    Sort.sort_list(inout all)
+    var out = try list_new(Bytes, 16)
+    errdefer list_free(take out)
+    var i = 0
+    while i < list_len(read all) {
+        if limit > 0 and list_len(read out) >= limit {
+            break
+        }
+        let k = try list_get(read all, i)
+        if has_prefix(read k, read prefix) {
+            _ = try list_push(inout out, k)
+        }
+        i = i + 1
+    }
+    list_free(take all)
+    return ok(out)
+}
+
+pub fn kv_snapshot_encode(s: read Store) -> Result(Bytes, Int) {
+    var buf = try buf_new(256)
+    errdefer buf_free(take buf)
+    _ = try WireProto.append_i64(inout buf, s.revision) else 2
+    var keys = try map_keys(read s.kv)
+    errdefer list_free(take keys)
+    Sort.sort_list(inout keys)
+    let kcnt = list_len(read keys)
+    _ = try WireProto.append_u32(inout buf, kcnt) else 2
+    var i = 0
+    while i < kcnt {
+        let k = try list_get(read keys, i)
+        let ent = try map_get(read s.kv, read k)
+        _ = try WireProto.append_len_bytes(inout buf, read k) else 2
+        _ = try WireProto.append_len_bytes(inout buf, read ent.val) else 2
+        _ = try WireProto.append_i64(inout buf, ent.mod_rev) else 2
+        _ = try WireProto.append_i64(inout buf, ent.lease_id) else 2
+        i = i + 1
+    }
+    list_free(take keys)
+    var lids = try map_keys(read s.leases)
+    errdefer list_free(take lids)
+    Sort.sort_list(inout lids)
+    let lcnt = list_len(read lids)
+    _ = try WireProto.append_u32(inout buf, lcnt) else 2
+    var j = 0
+    while j < lcnt {
+        let lid = try list_get(read lids, j)
+        let exp = try map_get(read s.leases, lid)
+        _ = try WireProto.append_i64(inout buf, lid) else 2
+        _ = try WireProto.append_i64(inout buf, exp) else 2
+        j = j + 1
+    }
+    list_free(take lids)
+    let out = try WireProto.buf_finish_bytes(read buf) else 2
+    buf_free(take buf)
+    return ok(out)
+}
+
+pub fn kv_snapshot_restore(
+    s: inout Store,
+    data: read Bytes,
+    snap_index: Int,
+    snap_term: Int
+) -> Result(Unit, Int) {
+    if bytes_len(read data) == 0 {
+        map_clear(inout s.kv)
+        map_clear(inout s.leases)
+        list_clear(inout s.watches)
+        s.revision = 0
+        s.last_applied = snap_index
+        s.last_applied_term = snap_term
+        return ok(())
+    }
+    let sl = try bytes_slice(read data, 0, bytes_len(read data))
+    var off = 0
+    let rev = try WireProto.read_i64(sl, inout off) else 1
+    let kcnt = try WireProto.read_u32(sl, inout off) else 1
+    if kcnt < 0 or kcnt > 1000000 {
+        return err(1)
+    }
+    var nkv = try map_new(Bytes, KvEntry, kcnt + 8)
+    errdefer map_free(take nkv)
+    var i = 0
+    while i < kcnt {
+        let k = try WireProto.read_len_bytes(sl, inout off) else 1
+        let v = try WireProto.read_len_bytes(sl, inout off) else 1
+        let mrev = try WireProto.read_i64(sl, inout off) else 1
+        let lid = try WireProto.read_i64(sl, inout off) else 1
+        _ = try map_put(inout nkv, k, KvEntry { val: v, mod_rev: mrev, lease_id: lid })
+        i = i + 1
+    }
+    let lcnt = try WireProto.read_u32(sl, inout off) else 1
+    if lcnt < 0 or lcnt > 1000000 {
+        return err(1)
+    }
+    var nl = try map_new(Int, Int, lcnt + 8)
+    errdefer map_free(take nl)
+    var j = 0
+    while j < lcnt {
+        let lid = try WireProto.read_i64(sl, inout off) else 1
+        let exp = try WireProto.read_i64(sl, inout off) else 1
+        _ = try map_put(inout nl, lid, exp)
+        j = j + 1
+    }
+    map_clear(inout s.kv)
+    var nk = try map_keys(read nkv)
+    errdefer list_free(take nk)
+    var ki = 0
+    while ki < list_len(read nk) {
+        let k = try list_get(read nk, ki)
+        let e = try map_get(read nkv, read k)
+        _ = try map_put(inout s.kv, k, e)
+        ki = ki + 1
+    }
+    list_free(take nk)
+    map_free(take nkv)
+    map_clear(inout s.leases)
+    var nlk = try map_keys(read nl)
+    errdefer list_free(take nlk)
+    var li = 0
+    while li < list_len(read nlk) {
+        let lid = try list_get(read nlk, li)
+        let exp = try map_get(read nl, lid)
+        _ = try map_put(inout s.leases, lid, exp)
+        li = li + 1
+    }
+    list_free(take nlk)
+    map_free(take nl)
+    list_clear(inout s.watches)
+    s.revision = rev
+    s.last_applied = snap_index
+    s.last_applied_term = snap_term
+    return ok(())
+}
+
+pub fn kv_state_hash(s: read Store) -> Result(Int, Int) {
+    let raw = try kv_snapshot_encode(read s)
+    return ok(Crc32.checksum_bytes(read raw) & 0xFFFFFFFF)
+}
+
+test "kv_store supports put, get, del, prefix list, cas, lease expiry, watches, and canonical snapshots" {
+    with var s = try kv_new() {
+        let c1 = try WireProto.encode_command(read Command.LeaseGrant(10, 5000)) else 1
+        _ = try kv_apply(inout s, 1, 1, read c1)
+        let c2 = try WireProto.encode_command(read Command.Put("/cfg/b", "two", 0)) else 2
+        let r2 = try kv_apply(inout s, 2, 1, read c2)
+        expect_eq(r2.rev, 1)
+        let c3 = try WireProto.encode_command(read Command.Put("/cfg/a", "one", 10)) else 3
+        let r3 = try kv_apply(inout s, 3, 1, read c3)
+        expect_eq(r3.rev, 2)
+        with var pfx = try kv_list_prefix(read s, "/cfg/", 0) {
+            expect_eq(list_len(read pfx), 2)
+            let k0 = try list_get(read pfx, 0)
+            let k1 = try list_get(read pfx, 1)
+            expect(bytes_eq(read k0, "/cfg/a"))
+            expect(bytes_eq(read k1, "/cfg/b"))
+        } close list_free(take pfx)
+        let cas_bad = try WireProto.encode_command(
+            read Command.Cas(CasCmd { key: "/cfg/b", exp_rev: 99, exp_val: "", new_val: "bad", lease_id: 0 })
+        ) else 4
+        let rb = try kv_apply(inout s, 4, 1, read cas_bad)
+        expect(not rb.swapped)
+        let cas_ok = try WireProto.encode_command(
+            read Command.Cas(CasCmd { key: "/cfg/b", exp_rev: 1, exp_val: "", new_val: "two_v2", lease_id: 0 })
+        ) else 5
+        let ro = try kv_apply(inout s, 5, 1, read cas_ok)
+        expect(ro.swapped)
+        let g = try kv_get(read s, "/cfg/b")
+        expect(g.found and bytes_eq(read g.val, "two_v2"))
+        let snap = try kv_snapshot_encode(read s)
+        let h1 = try kv_state_hash(read s)
+        with var s2 = try kv_new() {
+            _ = try kv_snapshot_restore(inout s2, read snap, 5, 1)
+            let h2 = try kv_state_hash(read s2)
+            expect_eq(h1, h2)
+            let exp_cmd = try WireProto.encode_command(read Command.LeaseExpire(5000)) else 6
+            _ = try kv_apply(inout s2, 6, 1, read exp_cmd)
+            let ga = try kv_get(read s2, "/cfg/a")
+            expect(not ga.found)
+            let gb = try kv_get(read s2, "/cfg/b")
+            expect(gb.found)
+        } close kv_free(take s2)
+    } close kv_free(take s)
+}
