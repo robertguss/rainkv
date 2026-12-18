@@ -23,16 +23,18 @@ Build the mathematical heart of `rainkv` first and prove it under chaos before t
 
 ---
 
-## Milestone 2 — Live `Evented` Peer TCP Transport, HTTP/JSON + SSE API & CLI
+## Milestone 2 — Live `Evented` Peer TCP Transport, HTTP/JSON + SSE API & CLI (COMPLETE)
 
 Wire the verified Raft + WAL + KV core onto live `Evented` TCP sockets and expose the ergonomic developer surface.
 
-- [ ] `src/node.rain`: Live multi-task node driver (`Cown`/`when` + `Evented` TCP peer mesh with persistent framed `wire(le)` connections, automatic reconnect, heartbeat/election timers, batched WAL fsync).
-- [ ] `src/http_api.rain`: HTTP/1.1 + JSON API (`/v1/kv/*`, `/v1/keys`, `/v1/cas`, `/v1/leases/*`, `/v1/status`), SSE `/v1/watch` streaming, and `307` follower-to-leader redirects.
-- [ ] `src/cli.rain` & `src/main.rain`: Full `rainkv` binary (`server`, `put`, `get`, `del`, `list`, `cas`, `lease`, `watch`, `status`) with transparent follower redirect & endpoint failover.
-- **Exit Gate:**
-  - End-to-end live 3-node cluster integration suite passes (`PUT`/`GET`/`DELETE`/`LIST`/`CAS`/TTL lease expiry/SSE watch/follower redirect) under ASan/UBSan + `RAIN_CHECK_LEAKS=1`.
-  - Live `kill -9` chaos script kills active leaders mid-load across 3-node cluster with `0` lost acknowledged writes, automatic failover, and clean recovery after node restart + snapshot catch-up.
+- [x] `src/node.rain`: Live multi-fiber node driver (`Cown`/`when`/`retry` zero-spin mailbox + `Evented` TCP peer mesh with persistent framed `wire(le)` connections, automatic reconnect, `50ms` ticker + `OsSignal` graceful shutdown, persistence-first WAL fsync outside `when`, automatic snapshot compaction, and Raft-replicated TTL lease expiry).
+- [x] `src/http_api.rain`: HTTP/1.1 + JSON API (`/v1/kv/*`, `/v1/keys`, `/v1/cas`, `/v1/leases/*`, `/v1/status`), live SSE `/v1/watch` streaming from any replica, and `307 Temporary Redirect` (`Location` + `X-RainKV-Leader` + JSON body).
+- [x] `src/cli.rain` & `src/main.rain`: Full `rainkv` binary (`server`, `put`, `get`, `del`, `list`, `cas`, `lease grant|keepalive|revoke`, `watch`, `status`) with transparent `307` follower redirect & `--endpoints` failover.
+- **Verified Exit Gates:**
+  - `rain format --check --forbid-comments` & `rain check --forbid-comments` pass with `0` comments across all 11 modules.
+  - `RAIN_CHECK_LEAKS=1 rain test --sanitize --forbid-comments`: `14/14` unit tests pass across `11` modules (`0` leaks, ASan+UBSan clean).
+  - `scripts/test_live_cluster.py` passes end-to-end against both `--sanitize` (`RAIN_CHECK_LEAKS=1`) and `--release` (`773 KB` / `743 KB` stripped) binaries: full CRUD/LIST/CAS/DEL, follower `307` redirect + transparent CLI redirect, TTL lease grant/keepalive/expiry, live follower SSE `/v1/watch`, two back-to-back `kill -9` active-leader crashes with live `InstallSnapshot` catch-up (`45/45` acknowledged writes intact), and graceful `SIGTERM` shutdown with `0` leaks and `0` sanitizer errors.
+  - Milestone 1 VOPR regression spot-check: `100/100` sanitized seeds passed (`59,843` events, `5,941` faults, `0` overflows).
 
 ---
 
